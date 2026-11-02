@@ -61,8 +61,15 @@ public class ExperimenterTCPServer : MonoBehaviour
     // SHARED STATUS SNAPSHOT
     // =========================================================
 
+    // Existing 11-field STATUS packet retained for older clients.
     private string statusSnapshot =
         "STATUS|0|0|None|None|WAITING|DISCONNECTED|0|0|0|0";
+
+    // Shape2D-only extended status, requested with SHAPE2D:STATUS.
+    // Fields 0..10 are compatible with the old STATUS layout; the
+    // final fields are response state and participant-ready flag.
+    private string shape2DStatusSnapshot =
+        "STATUS|0|12|None|None|IDLE|DISCONNECTED|0|0|0|0|NONE|0";
 
     private readonly object statusLock =
         new object();
@@ -250,6 +257,7 @@ public class ExperimenterTCPServer : MonoBehaviour
         {
             trialNumber = shape2DTrialManager.currentTrialNumber;
             totalTrials = Shape2DTrialManager.TotalTrials;
+            condition = shape2DTrialManager.CurrentCondition;
             stimulus = trialNumber > 0 ? shape2DTrialManager.GetCurrentShape().ToString() : "None";
             trialStatus = shape2DTrialManager.ExperimentComplete() ? "EXPERIMENT COMPLETE" :
                 shape2DTrialManager.IsTestModeActive() ? "TEST MODE" :
@@ -310,10 +318,58 @@ public class ExperimenterTCPServer : MonoBehaviour
             motor3Intensity;
 
 
+        // Separate Shape2D snapshot so the new GUI can poll Shape2D
+        // explicitly, independent of Haptic3D's command vocabulary.
+        string shapeSnapshot =
+            "STATUS|0|12|None|None|IDLE|" + espStatus + "|" +
+            motorIntensity + "|" + motor1Intensity + "|" +
+            motor2Intensity + "|" + motor3Intensity + "|NONE|0";
+
+        if (shape2DTrialManager != null)
+        {
+            Shape2DTrialManager manager = shape2DTrialManager;
+            string shapeState = manager.ExperimentComplete() ? "EXPERIMENT COMPLETE" :
+                manager.IsTestModeActive() ? "TEST MODE" :
+                manager.GetTrialState().ToString().ToUpperInvariant();
+            // Step 5: the 13-field Shape2D packet also exposes an explicit
+            // test-mode haptics flag in the existing response-state slot.
+            // This avoids changing the field count or the Haptic3D STATUS packet.
+            string answerState = manager.IsTestModeActive() ?
+                (manager.hapticController != null && manager.hapticController.hapticsEnabled ? "TEST_ON" : "TEST_OFF") :
+                manager.responseRecorded ? "RECORDED" :
+                manager.GetTrialState() == Shape2DTrialManager.TrialState.Complete ? "PENDING" : "NONE";
+
+            shapeSnapshot =
+                "STATUS|" + manager.currentTrialNumber + "|" + Shape2DTrialManager.TotalTrials + "|" +
+                manager.CurrentCondition + "|" +
+                (manager.currentTrialNumber > 0 || manager.IsTestModeActive() ? manager.GetCurrentShape().ToString() : "None") + "|" +
+                shapeState + "|" + espStatus + "|" +
+                motorIntensity + "|" + motor1Intensity + "|" +
+                motor2Intensity + "|" + motor3Intensity + "|" +
+                answerState + "|" + (manager.IsParticipantReady() ? "1" : "0");
+        }
+
         lock (statusLock)
         {
             statusSnapshot = snapshot;
+            shape2DStatusSnapshot = shapeSnapshot;
         }
+    }
+
+    // Called by TCP receiver threads: do not touch Unity objects here.
+    // Snapshots are produced on Unity's main thread in LateUpdate.
+    private bool TryGetStatusResponse(string command, out string response)
+    {
+        response = null;
+        bool isSharedStatus = command.Equals("STATUS", StringComparison.OrdinalIgnoreCase);
+        bool isShapeStatus = command.Equals("SHAPE2D:STATUS", StringComparison.OrdinalIgnoreCase);
+        if (!isSharedStatus && !isShapeStatus) return false;
+
+        lock (statusLock)
+        {
+            response = isShapeStatus ? shape2DStatusSnapshot : statusSnapshot;
+        }
+        return true;
     }
 
 
@@ -433,19 +489,9 @@ public class ExperimenterTCPServer : MonoBehaviour
                     received.Trim();
 
 
-                if (
-                    command.Equals(
-                        "STATUS",
-                        StringComparison.OrdinalIgnoreCase
-                    )
-                )
+                string response;
+                if (TryGetStatusResponse(command, out response))
                 {
-                    string response;
-
-                    lock (statusLock)
-                    {
-                        response = statusSnapshot;
-                    }
 
                     writer.WriteString(
                         response + "\n"
@@ -560,19 +606,9 @@ public class ExperimenterTCPServer : MonoBehaviour
                         received.Trim();
 
 
-                    if (
-                        command.Equals(
-                            "STATUS",
-                            StringComparison.OrdinalIgnoreCase
-                        )
-                    )
+                    string response;
+                    if (TryGetStatusResponse(command, out response))
                     {
-                        string response;
-
-                        lock (statusLock)
-                        {
-                            response = statusSnapshot;
-                        }
 
                         writer.WriteLine(response);
 
@@ -624,7 +660,19 @@ public class ExperimenterTCPServer : MonoBehaviour
 
 
         // =====================================================
-        // PARTICIPANT ID
+        // SHAPE2D-ONLY PARTICIPANT ID (does not modify Haptic3D)
+        // =====================================================
+        if (command.StartsWith("SHAPE2D:PARTICIPANT:", StringComparison.OrdinalIgnoreCase))
+        {
+            if (shape2DLogger != null)
+                shape2DLogger.SetParticipantID(command.Substring("SHAPE2D:PARTICIPANT:".Length).Trim());
+            else
+                Debug.LogWarning("Shape2DLogger not assigned; participant ID not recorded.");
+            return;
+        }
+
+        // =====================================================
+        // PARTICIPANT ID (original shared command, unchanged)
         // =====================================================
 
         if (
@@ -784,18 +832,84 @@ public class ExperimenterTCPServer : MonoBehaviour
 
 
         // =====================================================
-        // SHAPE2D TEST MODE
+        // SHAPE2D ORAL RESPONSE (free-text, only after END)
+        // =====================================================
+        const string responsePrefix = "SHAPE2D:RESPONSE:";
+        if (command.StartsWith(responsePrefix, StringComparison.OrdinalIgnoreCase))
+        {
+            if (shape2DTrialManager == null) return;
+
+            string responseText = command.Substring(responsePrefix.Length).Trim();
+            if (responseText.Length == 0 || responseText.Length > 100 ||
+                responseText.IndexOf('|') >= 0 || responseText.IndexOf('\n') >= 0 ||
+                responseText.IndexOf('\r') >= 0)
+            {
+                Debug.LogWarning("Shape2D response rejected: blank/invalid/over 100 characters.");
+                return;
+            }
+
+            // The actual stimulus enum is CylinderSilhouette, but a
+            // participant can reasonably answer 'Cylinder'.
+            if (responseText.Equals("Cylinder", StringComparison.OrdinalIgnoreCase) ||
+                responseText.Equals("Cylinder Silhouette", StringComparison.OrdinalIgnoreCase))
+                responseText = "CylinderSilhouette";
+            else if (responseText.Equals("NO_RESPONSE", StringComparison.OrdinalIgnoreCase) ||
+                     responseText.Equals("No response", StringComparison.OrdinalIgnoreCase))
+                responseText = "No Response";
+            else if (responseText.Equals("Unsure", StringComparison.OrdinalIgnoreCase))
+                responseText = "Unsure";
+            else
+            {
+                // Canonicalize known shapes for case-insensitive scoring.
+                foreach (Shape2DDetector.ShapeType shape in Enum.GetValues(typeof(Shape2DDetector.ShapeType)))
+                {
+                    if (responseText.Equals(shape.ToString(), StringComparison.OrdinalIgnoreCase))
+                    {
+                        responseText = shape.ToString();
+                        break;
+                    }
+                }
+            }
+
+            // Only commit the response state after its CSV row is actually saved.
+            if (shape2DTrialManager.GetTrialState() != Shape2DTrialManager.TrialState.Complete ||
+                shape2DTrialManager.responseRecorded)
+            {
+                Debug.LogWarning("Shape2D response rejected: END trial first, or response already entered.");
+                return;
+            }
+            if (shape2DLogger == null ||
+                !shape2DLogger.RecordShape2DResponse(shape2DTrialManager.currentTrialNumber,
+                    shape2DTrialManager.GetCurrentShape().ToString(), responseText))
+            {
+                Debug.LogError("Shape2D response not saved; remain on this trial and retry.");
+                return;
+            }
+            if (!shape2DTrialManager.RecordResponse(responseText))
+                Debug.LogError("Shape2D response saved but trial manager rejected it; review log before proceeding.");
+            return;
+        }
+
+        // =====================================================
+        // SHAPE2D TRIAL / TEST MODE COMMANDS
         // =====================================================
 
         switch (upperCommand)
         {
             case "SHAPE2D:TRIAL:PREPARE":
+            case "SHAPE2D:TRIAL:NEXT":  // Alias: only works after END + recorded response.
+                // Refuse to prepare a research trial without writable study logs.
+                if (shape2DLogger == null || !shape2DLogger.TryInitializeSession())
+                {
+                    Debug.LogWarning("Shape2D PREPARE blocked: set participant ID and verify writable logs.");
+                    return;
+                }
                 if (shape2DTrialManager != null && shape2DTrialManager.PrepareNextTrial())
                 {
                     if (esp32Serial != null) esp32Serial.MotorOff();
-                    if (shape2DLogger != null)
-                        shape2DLogger.LogShape2DEvent(shape2DTrialManager.currentTrialNumber,
-                            shape2DTrialManager.currentShape.ToString(), "Prepared");
+                    if (!shape2DLogger.LogShape2DEvent(shape2DTrialManager.currentTrialNumber,
+                        shape2DTrialManager.currentShape.ToString(), "Prepared"))
+                        Debug.LogError("Shape2D PREPARE event failed to save; inspect CSV before proceeding.");
                 }
                 return;
 
@@ -803,10 +917,22 @@ public class ExperimenterTCPServer : MonoBehaviour
                 if (shape2DTrialManager != null &&
                     shape2DTrialManager.GetTrialState() == Shape2DTrialManager.TrialState.Prepared)
                 {
+                    // Never run research trials without a coded ID / logger.
+                    if (shape2DLogger == null || !shape2DLogger.enableLogging ||
+                        string.IsNullOrWhiteSpace(shape2DLogger.participantID))
+                    {
+                        Debug.LogWarning("Shape2D START blocked: assign enabled Shape2DLogger and participant ID.");
+                        return;
+                    }
+
+                    // Write START to disk BEFORE enabling participant trial haptics.
+                    if (!shape2DLogger.StartShape2DTrial(shape2DTrialManager.currentTrialNumber,
+                        shape2DTrialManager.currentShape.ToString()))
+                    {
+                        Debug.LogError("Shape2D START blocked: CSV write failed.");
+                        return;
+                    }
                     shape2DTrialManager.StartTrial();
-                    if (shape2DLogger != null)
-                        shape2DLogger.StartShape2DTrial(shape2DTrialManager.currentTrialNumber,
-                            shape2DTrialManager.currentShape.ToString());
                 }
                 return;
 
@@ -818,19 +944,6 @@ public class ExperimenterTCPServer : MonoBehaviour
                     if (shape2DLogger != null)
                         shape2DLogger.EndShape2DTrial(shape2DTrialManager.currentTrialNumber,
                             shape2DTrialManager.currentShape.ToString());
-                }
-                return;
-
-            case "SHAPE2D:RESPONSE:SQUARE":
-            case "SHAPE2D:RESPONSE:CIRCLE":
-            case "SHAPE2D:RESPONSE:TRIANGLE":
-                if (shape2DTrialManager != null)
-                {
-                    string answer = upperCommand.Substring("SHAPE2D:RESPONSE:".Length);
-                    answer = char.ToUpperInvariant(answer[0]) + answer.Substring(1).ToLowerInvariant();
-                    if (shape2DTrialManager.RecordResponse(answer) && shape2DLogger != null)
-                        shape2DLogger.RecordShape2DResponse(shape2DTrialManager.currentTrialNumber,
-                            shape2DTrialManager.currentShape.ToString(), answer);
                 }
                 return;
 
@@ -1056,6 +1169,9 @@ public class ExperimenterTCPServer : MonoBehaviour
 
             case "SHAPE2D:EMERGENCY":
 
+                if (shape2DLogger != null)
+                    shape2DLogger.InterruptActiveTrial("Emergency stop");
+
                 if (shape2DTrialManager != null)
                 {
                     shape2DTrialManager
@@ -1077,8 +1193,15 @@ public class ExperimenterTCPServer : MonoBehaviour
         }
 
 
+        // Keep unknown Shape2D commands separate from Haptic3D.
+        if (upperCommand.StartsWith("SHAPE2D:"))
+        {
+            Debug.LogWarning("Unknown Shape2D command: " + command);
+            return;
+        }
+
         // =====================================================
-        // ORIGINAL HAPTIC3D TEST MODE
+        // ORIGINAL HAPTIC3D TEST MODE (unchanged)
         // =====================================================
 
         switch (upperCommand)

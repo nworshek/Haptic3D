@@ -1,4 +1,5 @@
 ﻿using UnityEngine;
+using System.Collections.Generic;
 
 public class Shape2DTrialManager : MonoBehaviour
 {
@@ -45,7 +46,56 @@ public class Shape2DTrialManager : MonoBehaviour
     [Header("Trial State")]
     public TrialState currentState = TrialState.Idle;
 
-    public const int TotalTrials = 3;
+    public const int TotalTrials = 12;
+    private readonly Shape2DDetector.ShapeType[] trialSequence = new Shape2DDetector.ShapeType[TotalTrials];
+    private bool sequenceGenerated = false;
+    public int CurrentConditionIndex => currentTrialNumber < 1 ? -1 : (currentTrialNumber - 1) / 3;
+    public string CurrentCondition => CurrentConditionIndex < 0 ? "None" : "T" + CurrentConditionIndex;
+    public bool CurrentTrialUsesHaptics => CurrentConditionIndex > 0;
+
+    private void GenerateSequence()
+    {
+        Shape2DDetector.ShapeType[] familiar = {
+            Shape2DDetector.ShapeType.Square,
+            Shape2DDetector.ShapeType.Circle,
+            Shape2DDetector.ShapeType.Triangle
+        };
+        Shape2DDetector.ShapeType[] sharedRandomPool = {
+            Shape2DDetector.ShapeType.Square,
+            Shape2DDetector.ShapeType.Circle,
+            Shape2DDetector.ShapeType.Triangle,
+            Shape2DDetector.ShapeType.Diamond,
+            Shape2DDetector.ShapeType.Pentagon,
+            Shape2DDetector.ShapeType.Hexagon,
+            Shape2DDetector.ShapeType.Trapezoid,
+            Shape2DDetector.ShapeType.Star,
+            Shape2DDetector.ShapeType.CylinderSilhouette
+        };
+        trialSequence[0] = familiar[0];
+        trialSequence[1] = familiar[1];
+        trialSequence[2] = familiar[2];
+        for (int block = 1; block <= 3; block++)
+        {
+            // T1 uses only familiar stimuli. T2 and T3 each draw three distinct
+            // shapes independently from the SAME pool. Between-block repeats allowed.
+            var pool = new List<Shape2DDetector.ShapeType>(
+                block == 1 ? familiar : sharedRandomPool);
+            for (int i = 0; i < 3; i++)
+            {
+                int choice = Random.Range(0, pool.Count);
+                trialSequence[block * 3 + i] = pool[choice];
+                pool.RemoveAt(choice);
+            }
+        }
+        sequenceGenerated = true;
+    }
+
+    public Shape2DDetector.ShapeType GetShapeForTrial(int number)
+    {
+        if (!sequenceGenerated) GenerateSequence();
+        if (number < 1 || number > TotalTrials) throw new System.ArgumentOutOfRangeException(nameof(number));
+        return trialSequence[number - 1];
+    }
     public int currentTrialNumber = 0;
     public string participantResponse = "";
     public bool responseRecorded = false;
@@ -85,6 +135,7 @@ public class Shape2DTrialManager : MonoBehaviour
 
     void Start()
     {
+        GenerateSequence();
         currentState = TrialState.Idle;
         currentTrialNumber = 0;
         participantResponse = "";
@@ -99,7 +150,7 @@ public class Shape2DTrialManager : MonoBehaviour
 
         if (shapeDetector != null)
         {
-            shapeDetector.activeShape = currentShape;
+            shapeDetector.SetActiveShape(currentShape);
         }
 
         UpdateShapeVisualization();
@@ -180,7 +231,7 @@ public class Shape2DTrialManager : MonoBehaviour
         }
 
         if (trialNumber < 1 || trialNumber > TotalTrials ||
-            shape != ShapeForTrial(trialNumber) ||
+            shape != GetShapeForTrial(trialNumber) ||
             (currentTrialNumber != 0 && (currentState != TrialState.Complete || trialNumber != currentTrialNumber + 1)) ||
             (currentTrialNumber == 0 && trialNumber != 1))
         {
@@ -197,7 +248,7 @@ public class Shape2DTrialManager : MonoBehaviour
 
         if (shapeDetector != null)
         {
-            shapeDetector.activeShape = shape;
+            shapeDetector.SetActiveShape(shape);
         }
 
         if (hapticController != null)
@@ -243,10 +294,12 @@ public class Shape2DTrialManager : MonoBehaviour
 
         currentState = TrialState.Active;
         trialActive = true;
+        UpdateShapeVisualization();
 
         if (hapticController != null)
         {
-            hapticController.EnableHaptics();
+            if (CurrentTrialUsesHaptics) hapticController.EnableHaptics();
+            else hapticController.DisableHaptics();
         }
 
         Debug.Log(
@@ -280,8 +333,9 @@ public class Shape2DTrialManager : MonoBehaviour
 
         trialActive = false;
         currentState = TrialState.Complete;
-        // Shape identification is assessed later in the questionnaire.
-        responseRecorded = true;
+        UpdateShapeVisualization();
+        // Await the experimenter's oral-response entry before advancing.
+        responseRecorded = false;
 
         Debug.Log(
             "Shape2D trial ended: Trial " +
@@ -291,26 +345,16 @@ public class Shape2DTrialManager : MonoBehaviour
 
 
     // =========================================================
-    // FIXED THREE-TRIAL PARTICIPANT SEQUENCE
+    // TWELVE-TRIAL PARTICIPANT SEQUENCE
     // =========================================================
-    public static Shape2DDetector.ShapeType ShapeForTrial(int number)
-    {
-        switch (number)
-        {
-            case 1: return Shape2DDetector.ShapeType.Square;
-            case 2: return Shape2DDetector.ShapeType.Circle;
-            default: return Shape2DDetector.ShapeType.Triangle;
-        }
-    }
-
     public bool PrepareNextTrial()
     {
         if (experimenterTestMode || trialActive || currentTrialNumber >= TotalTrials)
             return false;
-        if (currentTrialNumber > 0 && (currentState != TrialState.Complete))
+        if (currentTrialNumber > 0 && (currentState != TrialState.Complete || !responseRecorded))
             return false;
         int next = currentTrialNumber + 1;
-        PrepareTrial(next, ShapeForTrial(next));
+        PrepareTrial(next, GetShapeForTrial(next));
         return currentState == TrialState.Prepared && currentTrialNumber == next;
     }
 
@@ -318,8 +362,7 @@ public class Shape2DTrialManager : MonoBehaviour
     {
         if (currentState != TrialState.Complete || responseRecorded)
             return false;
-        if (response != "Square" && response != "Circle" && response != "Triangle")
-            return false;
+        if (string.IsNullOrWhiteSpace(response)) return false;
         participantResponse = response;
         responseRecorded = true;
         return true;
@@ -328,7 +371,7 @@ public class Shape2DTrialManager : MonoBehaviour
     public bool ExperimentComplete()
     {
         return currentTrialNumber == TotalTrials &&
-               currentState == TrialState.Complete;
+               currentState == TrialState.Complete && responseRecorded;
     }
 
     // =========================================================
@@ -436,7 +479,7 @@ public class Shape2DTrialManager : MonoBehaviour
 
         if (shapeDetector != null)
         {
-            shapeDetector.activeShape = shape;
+            shapeDetector.SetActiveShape(shape);
         }
 
         // Always disable haptics when switching shapes.
@@ -506,7 +549,8 @@ public class Shape2DTrialManager : MonoBehaviour
     {
         // Only experimenter test mode can display the selected shape.
         // Never deactivate shape GameObjects: their other components may be needed.
-        bool showShapes = experimenterTestMode && showDevelopmentShape;
+        bool showShapes = (experimenterTestMode && showDevelopmentShape) ||
+                          (currentState == TrialState.Active && CurrentConditionIndex == 0);
         SetShapeRenderers(squareRender, showShapes && currentShape == Shape2DDetector.ShapeType.Square);
         SetShapeRenderers(circleRender, showShapes && currentShape == Shape2DDetector.ShapeType.Circle);
         SetShapeRenderers(triangleRender, showShapes && currentShape == Shape2DDetector.ShapeType.Triangle);

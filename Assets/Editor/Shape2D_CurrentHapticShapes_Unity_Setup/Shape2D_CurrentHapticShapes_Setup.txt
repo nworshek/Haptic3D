@@ -1,0 +1,14 @@
+UNITY SCENE SETUP — SHAPE2D CURRENT HAPTIC SHAPES
+
+1. Back up the scene first. Use the existing Step 2 Shape2DDetector.cs and Shape2DTrialManager.cs.
+2. In Unity, create an Empty GameObject under Shape2D/Shape2DExperiment named CurrentHapticShapes if it does not already exist.
+3. Save Shape2DCurrentHapticShapesBuilder.cs to Assets/Editor/ (create Editor folder if needed).
+4. Select CurrentHapticShapes in the Hierarchy.
+5. Choose Tools > Shape2D > Build CurrentHapticShapes.
+6. Confirm nine Shape_* children appear, each with MeshFilter and MeshRenderer. They will initially have Renderer.enabled=false.
+7. Select Shape2DTrialManager. Check Development Shape Visualization: Square Render, Circle Render and Triangle Render should be filled with the new objects.
+8. Check that Shape2DDetector has its Fingertip Transform assigned, and that Trial Manager points to the Detector and Haptic Controller.
+9. Save the scene (Ctrl+S). In Play mode, using the existing experimenter controls, T0 should show one matching familiar shape ONLY while ACTIVE. T1/T2/T3 should not display shapes, and haptics should be OFF in T0.
+10. This editor helper does not modify Haptic3D or install runtime scripts. The other six shape meshes are generated for inspectability but remain hidden by the current trial manager. Contact detection for all nine shapes comes from Shape2DDetector.cs, not colliders/meshes.
+
+IMPORTANT: Rebuild the visual meshes after changing shape dimensions in Shape2DDetector. The script aligns CurrentHapticShapes with Shape2DDetector at build time; keep both under the same calibrated parent and avoid later moving one independently. All shape dimensions are in meters. Verify actual camera-facing visibility and offset in HoloLens; the displayed meshes may be occluded by an opaque backdrop unless correctly positioned. Do not deploy to participants until tested.

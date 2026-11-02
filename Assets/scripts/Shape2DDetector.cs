@@ -1,101 +1,91 @@
 ﻿using UnityEngine;
 
+// Detects whether a tracked fingertip is inside the FILLED area of a 2D shape.
+// This is Shape2D-only. No Haptic3D scripts or objects are modified.
 [DefaultExecutionOrder(200)]
 public class Shape2DDetector : MonoBehaviour
 {
-    // =========================================================
-    // SHAPE TYPE
-    // =========================================================
-
+    // Existing enum values must keep their positions for Unity-serialized scenes.
     public enum ShapeType
     {
-        Square,
-        Circle,
-        Triangle
+        Square = 0,
+        Circle = 1,
+        Triangle = 2,
+        Diamond = 3,
+        Pentagon = 4,
+        Hexagon = 5,
+        Trapezoid = 6,
+        Star = 7,
+        CylinderSilhouette = 8
     }
 
-
-    // =========================================================
-    // REFERENCES
-    // =========================================================
-
     [Header("References")]
-    [Tooltip("The tracked fingertip used for shape exploration.")]
+    [Tooltip("Tracked fingertip proxy from the HoloLens hand-tracking system.")]
     public Transform fingertip;
-
-
-    // =========================================================
-    // ACTIVE SHAPE
-    // =========================================================
 
     [Header("Active Shape")]
     public ShapeType activeShape = ShapeType.Square;
 
-
-    // =========================================================
-    // SQUARE
-    // =========================================================
-
-    [Header("Square")]
+    [Header("Familiar Shapes (meters)")]
     public float squareWidth = 0.15f;
     public float squareHeight = 0.15f;
-
-
-    // =========================================================
-    // CIRCLE
-    // =========================================================
-
-    [Header("Circle")]
     public float circleRadius = 0.075f;
-
-
-    // =========================================================
-    // TRIANGLE
-    // =========================================================
-
-    [Header("Triangle")]
-    [Tooltip("Width of the triangle base.")]
     public float triangleWidth = 0.15f;
-
-    [Tooltip("Height of the triangle.")]
     public float triangleHeight = 0.15f;
 
-
-    // =========================================================
-    // DETECTION
-    // =========================================================
+    [Header("Additional 2D Shapes (meters)")]
+    [Tooltip("Overall width of additional shapes.")]
+    public float additionalShapeWidth = 0.15f;
+    [Tooltip("Overall height of additional shapes.")]
+    public float additionalShapeHeight = 0.15f;
+    [Range(0.2f, 0.9f)]
+    [Tooltip("Top edge width of trapezoid as a fraction of its bottom edge width.")]
+    public float trapezoidTopWidthFraction = 0.55f;
+    [Range(0.2f, 0.85f)]
+    [Tooltip("Star inner point radius relative to outer point radius.")]
+    public float starInnerRadiusFraction = 0.45f;
+    [Range(0.05f, 0.49f)]
+    [Tooltip("Height of each rounded cylinder end as a fraction of overall height. This is a flat 2D silhouette.")]
+    public float cylinderCapHeightFraction = 0.22f;
 
     [Header("Detection")]
-    [Tooltip("How close the fingertip must be to the interaction plane.")]
+    [Tooltip("Maximum fingertip distance from interaction plane when entering.")]
     public float planeDepthTolerance = 0.02f;
-
-    [Tooltip("Exit depth tolerance while already inside a shape. Must be >= entry tolerance.")]
+    [Tooltip("Maximum fingertip distance from interaction plane while already touching.")]
     public float planeExitTolerance = 0.03f;
-
-    [Tooltip("Extra outward margin while already touching a shape (meters).")]
+    [Tooltip("Outward edge margin (meters) only while already touching.")]
     public float shapeExitMargin = 0.005f;
 
-
-    // =========================================================
-    // DEBUG / STATUS
-    // =========================================================
-
-    [Header("Debug")]
+    [Header("Debug / Runtime Status")]
     public bool showDebugShape = true;
-
-    [Tooltip("True while the fingertip is inside the active shape.")]
     public bool touchingBoundary = false;
-
-    [Tooltip("Distance of the fingertip from the interaction plane.")]
     public float fingertipDepthFromPlane = 0f;
 
+    private ShapeType lastEvaluatedShape = ShapeType.Square;
 
-    // =========================================================
-    // UPDATE
-    // =========================================================
-
-    void LateUpdate()
+    private void OnEnable()
     {
+        touchingBoundary = false;
+        lastEvaluatedShape = activeShape;
+    }
+
+    // Use this from the trial manager to avoid carrying a stale contact
+    // state across shape switches.
+    public void SetActiveShape(ShapeType shape)
+    {
+        activeShape = shape;
+        touchingBoundary = false;
+        lastEvaluatedShape = shape;
+    }
+
+    private void LateUpdate()
+    {
+        if (lastEvaluatedShape != activeShape)
+        {
+            touchingBoundary = false;
+            lastEvaluatedShape = activeShape;
+        }
+
         if (fingertip == null)
         {
             touchingBoundary = false;
@@ -103,21 +93,12 @@ public class Shape2DDetector : MonoBehaviour
             return;
         }
 
-        // Convert fingertip world position into the local
-        // coordinate system of ShapeInteractionPlane.
-        Vector3 localPoint =
-            transform.InverseTransformPoint(
-                fingertip.position
-            );
+        Vector3 localPoint = transform.InverseTransformPoint(fingertip.position);
+        fingertipDepthFromPlane = Mathf.Abs(localPoint.z);
 
-        // Measure how far the fingertip is from the plane.
-        fingertipDepthFromPlane =
-            Mathf.Abs(localPoint.z);
-
-        // Fingertip must be close enough to the interaction plane.
         float depthLimit = touchingBoundary
-            ? Mathf.Max(planeDepthTolerance, planeExitTolerance)
-            : planeDepthTolerance;
+            ? Mathf.Max(Mathf.Max(0f, planeDepthTolerance), planeExitTolerance)
+            : Mathf.Max(0f, planeDepthTolerance);
 
         if (fingertipDepthFromPlane > depthLimit)
         {
@@ -125,413 +106,208 @@ public class Shape2DDetector : MonoBehaviour
             return;
         }
 
-        // Check whether the fingertip is inside
-        // the currently active shape.
         float margin = touchingBoundary ? Mathf.Max(0f, shapeExitMargin) : 0f;
+        touchingBoundary = Contains(new Vector2(localPoint.x, localPoint.y), activeShape, margin);
+    }
 
-        switch (activeShape)
+    private bool Contains(Vector2 point, ShapeType shape, float margin)
+    {
+        switch (shape)
         {
             case ShapeType.Square:
-
-                touchingBoundary =
-                    IsInsideSquare(localPoint, margin);
-
-                break;
-
+                return Mathf.Abs(point.x) <= Mathf.Max(0f, squareWidth) * 0.5f + margin &&
+                       Mathf.Abs(point.y) <= Mathf.Max(0f, squareHeight) * 0.5f + margin;
 
             case ShapeType.Circle:
+                return point.magnitude <= Mathf.Max(0f, circleRadius) + margin;
 
-                touchingBoundary =
-                    IsInsideCircle(localPoint, margin);
-
-                break;
-
-
-            case ShapeType.Triangle:
-
-                touchingBoundary =
-                    IsInsideTriangle(localPoint, margin);
-
-                break;
-
+            case ShapeType.CylinderSilhouette:
+                return InsideCylinderSilhouette(point, margin);
 
             default:
+                Vector2[] polygon = GetPolygon(shape);
+                if (polygon == null || polygon.Length < 3) return false;
+                if (PointInPolygon(point, polygon)) return true;
 
-                touchingBoundary = false;
-
-                break;
+                // Margin only extends the shape when the fingertip was
+                // already inside on the previous frame (hysteresis).
+                if (margin <= 0f) return false;
+                for (int i = 0; i < polygon.Length; i++)
+                {
+                    if (DistanceToSegment(point, polygon[i], polygon[(i + 1) % polygon.Length]) <= margin)
+                        return true;
+                }
+                return false;
         }
     }
 
-
-    // =========================================================
-    // SQUARE DETECTION
-    // =========================================================
-
-    private bool IsInsideSquare(Vector3 point, float margin)
+    // Flat, filled vertical capsule-like silhouette used as the experimental
+    // 'cylinder' stimulus. No 3D collider, depth, or 3D geometry is involved.
+    private bool InsideCylinderSilhouette(Vector2 point, float margin)
     {
-        float halfWidth =
-            squareWidth * 0.5f;
+        float halfW = Mathf.Max(0.001f, additionalShapeWidth) * 0.5f;
+        float halfH = Mathf.Max(0.001f, additionalShapeHeight) * 0.5f;
+        float capY = Mathf.Max(0.001f, additionalShapeHeight * cylinderCapHeightFraction);
+        capY = Mathf.Min(capY, halfH);
+        float centerY = halfH - capY;
 
-        float halfHeight =
-            squareHeight * 0.5f;
-
-        return
-            Mathf.Abs(point.x) <= halfWidth + margin &&
-            Mathf.Abs(point.y) <= halfHeight + margin;
-    }
-
-
-    // =========================================================
-    // CIRCLE DETECTION
-    // =========================================================
-
-    private bool IsInsideCircle(Vector3 point, float margin)
-    {
-        float distanceFromCenter =
-            new Vector2(
-                point.x,
-                point.y
-            ).magnitude;
-
-        return
-            distanceFromCenter <= circleRadius + margin;
-    }
-
-
-    // =========================================================
-    // TRIANGLE DETECTION
-    // =========================================================
-
-    private bool IsInsideTriangle(Vector3 point, float margin)
-    {
-        float halfWidth =
-            triangleWidth * 0.5f;
-
-        float halfHeight =
-            triangleHeight * 0.5f;
-
-        Vector2 top =
-            new Vector2(
-                0f,
-                halfHeight
-            );
-
-        Vector2 bottomLeft =
-            new Vector2(
-                -halfWidth,
-                -halfHeight
-            );
-
-        Vector2 bottomRight =
-            new Vector2(
-                halfWidth,
-                -halfHeight
-            );
-
-        Vector2 fingertipPoint =
-            new Vector2(
-                point.x,
-                point.y
-            );
-
-        if (PointInTriangle(fingertipPoint, top, bottomLeft, bottomRight))
-        {
+        // Central body; rounded ends above and below it.
+        if (Mathf.Abs(point.y) <= centerY && Mathf.Abs(point.x) <= halfW + margin)
             return true;
-        }
 
-        // When already touching, permit a small outward edge margin.
-        // This reduces chatter without enlarging the initial activation region.
-        if (margin <= 0f)
+        float dy = Mathf.Abs(point.y) - centerY;
+        if (dy < 0f) dy = 0f;
+        float rx = halfW + margin;
+        float ry = capY + margin;
+        return (point.x * point.x) / (rx * rx) + (dy * dy) / (ry * ry) <= 1f;
+    }
+
+    private Vector2[] GetPolygon(ShapeType shape)
+    {
+        float w = Mathf.Max(0.001f, additionalShapeWidth);
+        float h = Mathf.Max(0.001f, additionalShapeHeight);
+        float x = w * 0.5f;
+        float y = h * 0.5f;
+
+        switch (shape)
         {
-            return false;
+            case ShapeType.Triangle:
+                x = Mathf.Max(0.001f, triangleWidth) * 0.5f;
+                y = Mathf.Max(0.001f, triangleHeight) * 0.5f;
+                return new [] { new Vector2(0f, y), new Vector2(-x, -y), new Vector2(x, -y) };
+
+            case ShapeType.Diamond:
+                return new [] { new Vector2(0f, y), new Vector2(x, 0f),
+                               new Vector2(0f, -y), new Vector2(-x, 0f) };
+
+            case ShapeType.Pentagon:
+                return RegularPolygon(5, x, y);
+
+            case ShapeType.Hexagon:
+                return RegularPolygon(6, x, y);
+
+            case ShapeType.Trapezoid:
+                float tx = x * Mathf.Clamp(trapezoidTopWidthFraction, 0.2f, 0.9f);
+                return new [] { new Vector2(-tx, y), new Vector2(tx, y),
+                               new Vector2(x, -y), new Vector2(-x, -y) };
+
+            case ShapeType.Star:
+                Vector2[] star = new Vector2[10];
+                float inner = Mathf.Clamp(starInnerRadiusFraction, 0.2f, 0.85f);
+                for (int i = 0; i < 10; i++)
+                {
+                    float a = Mathf.PI * 0.5f + i * Mathf.PI / 5f;
+                    float radius = i % 2 == 0 ? 1f : inner;
+                    star[i] = new Vector2(Mathf.Cos(a) * x * radius, Mathf.Sin(a) * y * radius);
+                }
+                return star;
         }
-
-        float edgeDistance = Mathf.Min(
-            DistanceToSegment(fingertipPoint, top, bottomLeft),
-            Mathf.Min(
-                DistanceToSegment(fingertipPoint, bottomLeft, bottomRight),
-                DistanceToSegment(fingertipPoint, bottomRight, top)
-            )
-        );
-
-        return edgeDistance <= margin;
+        return null;
     }
 
-
-    // =========================================================
-    // POINT-IN-TRIANGLE TEST
-    // =========================================================
-
-    private bool PointInTriangle(
-        Vector2 point,
-        Vector2 a,
-        Vector2 b,
-        Vector2 c
-    )
+    private static Vector2[] RegularPolygon(int sides, float rx, float ry)
     {
-        float d1 =
-            Sign(
-                point,
-                a,
-                b
-            );
-
-        float d2 =
-            Sign(
-                point,
-                b,
-                c
-            );
-
-        float d3 =
-            Sign(
-                point,
-                c,
-                a
-            );
-
-        bool hasNegative =
-            d1 < 0f ||
-            d2 < 0f ||
-            d3 < 0f;
-
-        bool hasPositive =
-            d1 > 0f ||
-            d2 > 0f ||
-            d3 > 0f;
-
-        return !(hasNegative && hasPositive);
-    }
-
-
-    private float DistanceToSegment(Vector2 point, Vector2 a, Vector2 b)
-    {
-        Vector2 segment = b - a;
-        float lengthSquared = segment.sqrMagnitude;
-        if (lengthSquared <= 0.00000001f)
+        Vector2[] vertices = new Vector2[sides];
+        for (int i = 0; i < sides; i++)
         {
-            return Vector2.Distance(point, a);
+            float angle = Mathf.PI * 0.5f + i * 2f * Mathf.PI / sides;
+            vertices[i] = new Vector2(Mathf.Cos(angle) * rx, Mathf.Sin(angle) * ry);
         }
-
-        float t = Mathf.Clamp01(Vector2.Dot(point - a, segment) / lengthSquared);
-        return Vector2.Distance(point, a + t * segment);
+        return vertices;
     }
 
-
-    private float Sign(
-        Vector2 p1,
-        Vector2 p2,
-        Vector2 p3
-    )
+    // Ray-casting handles both convex polygons and the concave star.
+    private static bool PointInPolygon(Vector2 point, Vector2[] vertices)
     {
-        return
-            (p1.x - p3.x) *
-            (p2.y - p3.y) -
-            (p2.x - p3.x) *
-            (p1.y - p3.y);
-    }
-
-
-    void OnDisable()
-    {
-        touchingBoundary = false;
-    }
-
-
-    // =========================================================
-    // DEBUG VISUALIZATION
-    // =========================================================
-
-    void OnDrawGizmos()
-    {
-        if (!showDebugShape)
+        bool inside = false;
+        for (int i = 0, j = vertices.Length - 1; i < vertices.Length; j = i++)
         {
-            return;
+            Vector2 a = vertices[i];
+            Vector2 b = vertices[j];
+            if (DistanceToSegment(point, a, b) <= 0.000001f) return true;
+            bool crosses = (a.y > point.y) != (b.y > point.y);
+            if (crosses && point.x < (b.x - a.x) * (point.y - a.y) / (b.y - a.y) + a.x)
+                inside = !inside;
         }
+        return inside;
+    }
 
-        Gizmos.matrix =
-            transform.localToWorldMatrix;
+    private static float DistanceToSegment(Vector2 p, Vector2 a, Vector2 b)
+    {
+        Vector2 ab = b - a;
+        float lengthSquared = ab.sqrMagnitude;
+        if (lengthSquared <= 0.00000001f) return Vector2.Distance(p, a);
+        float t = Mathf.Clamp01(Vector2.Dot(p - a, ab) / lengthSquared);
+        return Vector2.Distance(p, a + t * ab);
+    }
 
+    private void OnDrawGizmos()
+    {
+        if (!showDebugShape) return;
+        Gizmos.matrix = transform.localToWorldMatrix;
         switch (activeShape)
         {
             case ShapeType.Square:
-
-                DrawSquareGizmo();
-
+                Gizmos.DrawWireCube(Vector3.zero, new Vector3(squareWidth, squareHeight, 0.001f));
                 break;
-
-
             case ShapeType.Circle:
-
-                DrawCircleGizmo();
-
+                DrawEllipse(Mathf.Max(0f, circleRadius), Mathf.Max(0f, circleRadius));
                 break;
-
-
-            case ShapeType.Triangle:
-
-                DrawTriangleGizmo();
-
+            case ShapeType.CylinderSilhouette:
+                DrawCylinderSilhouette();
+                break;
+            default:
+                Vector2[] vertices = GetPolygon(activeShape);
+                if (vertices != null)
+                    for (int i = 0; i < vertices.Length; i++)
+                        Gizmos.DrawLine(vertices[i], vertices[(i + 1) % vertices.Length]);
                 break;
         }
     }
 
-
-    // =========================================================
-    // SQUARE DEBUG
-    // =========================================================
-
-    private void DrawSquareGizmo()
+    private static void DrawEllipse(float rx, float ry)
     {
-        Gizmos.DrawWireCube(
-            Vector3.zero,
-            new Vector3(
-                squareWidth,
-                squareHeight,
-                0.001f
-            )
-        );
-    }
-
-
-    // =========================================================
-    // CIRCLE DEBUG
-    // =========================================================
-
-    private void DrawCircleGizmo()
-    {
-        const int segments = 64;
-
-        Vector3 previousPoint =
-            new Vector3(
-                circleRadius,
-                0f,
-                0f
-            );
-
-        for (int i = 1; i <= segments; i++)
+        const int n = 64;
+        for (int i = 0; i < n; i++)
         {
-            float angle =
-                ((float)i / segments) *
-                Mathf.PI *
-                2f;
-
-            Vector3 currentPoint =
-                new Vector3(
-                    Mathf.Cos(angle) *
-                    circleRadius,
-
-                    Mathf.Sin(angle) *
-                    circleRadius,
-
-                    0f
-                );
-
-            Gizmos.DrawLine(
-                previousPoint,
-                currentPoint
-            );
-
-            previousPoint =
-                currentPoint;
+            float a = i * 2f * Mathf.PI / n;
+            float b = (i + 1) * 2f * Mathf.PI / n;
+            Gizmos.DrawLine(new Vector3(Mathf.Cos(a) * rx, Mathf.Sin(a) * ry, 0f),
+                            new Vector3(Mathf.Cos(b) * rx, Mathf.Sin(b) * ry, 0f));
         }
     }
 
-
-    // =========================================================
-    // TRIANGLE DEBUG
-    // =========================================================
-
-    private void DrawTriangleGizmo()
+    private void DrawCylinderSilhouette()
     {
-        float halfWidth =
-            triangleWidth * 0.5f;
-
-        float halfHeight =
-            triangleHeight * 0.5f;
-
-        Vector3 top =
-            new Vector3(
-                0f,
-                halfHeight,
-                0f
-            );
-
-        Vector3 bottomLeft =
-            new Vector3(
-                -halfWidth,
-                -halfHeight,
-                0f
-            );
-
-        Vector3 bottomRight =
-            new Vector3(
-                halfWidth,
-                -halfHeight,
-                0f
-            );
-
-        Gizmos.DrawLine(
-            top,
-            bottomLeft
-        );
-
-        Gizmos.DrawLine(
-            bottomLeft,
-            bottomRight
-        );
-
-        Gizmos.DrawLine(
-            bottomRight,
-            top
-        );
+        const int segments = 40;
+        float hw = Mathf.Max(0.001f, additionalShapeWidth) * 0.5f;
+        float hh = Mathf.Max(0.001f, additionalShapeHeight) * 0.5f;
+        float cap = Mathf.Min(hh, Mathf.Max(0.001f, additionalShapeHeight * cylinderCapHeightFraction));
+        float cy = hh - cap;
+        Gizmos.DrawLine(new Vector3(-hw, -cy, 0f), new Vector3(-hw, cy, 0f));
+        Gizmos.DrawLine(new Vector3(hw, -cy, 0f), new Vector3(hw, cy, 0f));
+        for (int i = 0; i < segments; i++)
+        {
+            float a = i * Mathf.PI / segments;
+            float b = (i + 1) * Mathf.PI / segments;
+            Gizmos.DrawLine(new Vector3(Mathf.Cos(a) * hw, cy + Mathf.Sin(a) * cap, 0f),
+                            new Vector3(Mathf.Cos(b) * hw, cy + Mathf.Sin(b) * cap, 0f));
+            Gizmos.DrawLine(new Vector3(Mathf.Cos(a) * hw, -cy - Mathf.Sin(a) * cap, 0f),
+                            new Vector3(Mathf.Cos(b) * hw, -cy - Mathf.Sin(b) * cap, 0f));
+        }
     }
 
+    // Original public API: keep existing experimenter test-mode calls intact.
+    public void SetSquare() { SetActiveShape(ShapeType.Square); }
+    public void SetCircle() { SetActiveShape(ShapeType.Circle); }
+    public void SetTriangle() { SetActiveShape(ShapeType.Triangle); }
+    public string GetActiveShape() { return activeShape.ToString(); }
 
-    // =========================================================
-    // PUBLIC SHAPE CONTROLS
-    // =========================================================
+    // Legacy method name; returns contact anywhere INSIDE the filled shape.
+    public bool IsTouchingBoundary() { return touchingBoundary; }
 
-    public void SetSquare()
+    private void OnDisable()
     {
         touchingBoundary = false;
-        activeShape =
-            ShapeType.Square;
-    }
-
-
-    public void SetCircle()
-    {
-        touchingBoundary = false;
-        activeShape =
-            ShapeType.Circle;
-    }
-
-
-    public void SetTriangle()
-    {
-        touchingBoundary = false;
-        activeShape =
-            ShapeType.Triangle;
-    }
-
-
-    public string GetActiveShape()
-    {
-        return activeShape.ToString();
-    }
-
-
-    // =========================================================
-    // HAPTIC STATUS
-    // =========================================================
-
-    // Kept for compatibility with Shape2DHapticController.
-    // Although the old name says "Boundary", this now returns
-    // true anywhere inside the filled active shape.
-    public bool IsTouchingBoundary()
-    {
-        return touchingBoundary;
     }
 }
