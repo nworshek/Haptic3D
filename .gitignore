@@ -49,3 +49,34 @@ sysinfo.txt
 
 # Signing certificates
 *.pfx
+
+# ==========================================
+# RE:GAIN - Research Data and Logs
+# ==========================================
+
+# Shape2D participant data
+REGAIN_Shape2D_Data/
+Shape2D Test Data/
+Shape2DResults.csv
+Shape2DSequence.csv
+
+# Haptic3D experiment data
+Haptic3D Test Data/
+TrialLog.csv
+
+# Diagnostic logs
+shape2d_hardware_diagnostics.log
+*.log
+
+# Research exports and recordings
+ExperimenterApp/Shape2D/data/
+ExperimenterApp/Shape2D/logs/
+ExperimenterApp/Shape2D/results/
+
+# Ignore research CSV files anywhere in the project
+*.csv
+
+# Keep folders even when nested
+**/REGAIN_Shape2D_Data/
+**/Shape2D Test Data/
+**/Haptic3D Test Data/

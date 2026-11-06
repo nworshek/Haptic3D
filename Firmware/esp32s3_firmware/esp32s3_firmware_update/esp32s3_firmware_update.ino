@@ -1,378 +1,252 @@
-
 #include <Arduino.h>
 #include <Wire.h>
 #include <Adafruit_PWMServoDriver.h>
-#include <ctype.h>
-#include <stdlib.h>
-#include <string.h>
 
-// ============================================================
-// RE:GAIN - SINGLE MOTOR HAPTIC CONTROLLER
+// RE:GAIN Shape2D - one motor, protocol compatible with the existing Python GUI.
+// XIAO ESP32-S3: I2C SDA=GPIO5, SCL=GPIO6; PCA9685 address 0x40;
+// physical index motor = PCA9685 LED2, exposed as serial M2.
 //
-// Board: Seeed XIAO ESP32-S3
-// Driver: PCA9685
-// Motor: M2 = Index Finger = LED2
-// ============================================================
+// IMPORTANT: A PCA9685 output is not rated to drive the Adafruit #1201 motor
+// directly. Use a correctly rated external motor driver and independent
+// hardware disable before powering the motor or using it with participants.
+// This firmware corrects a SOFTWARE FAULT-RECOVERY BUG but is NOT a
+// physical fail-safe: an I2C outage can leave the PCA9685 at its last output.
 
-// HARDWARE CONFIGURATION
-#define SDA_PIN 5
-#define SCL_PIN 6
-#define PCA_ADDRESS 0x40
-#define MOTOR_CHANNEL 2
+#define SDA_PIN      5
+#define SCL_PIN      6
+#define PCA_ADDR     0x40
+#define MOTOR_CH     2
+#define BAUD         115200
+#define PWM_FREQ     1000
 
-#define SERIAL_BAUD 115200
-#define PWM_FREQUENCY 1000
+static const unsigned long WATCHDOG_MS = 1500;
+static const unsigned long OFF_RETRY_MS = 250;
+static const unsigned long RETRY_LOG_MS = 1500;
 
-// COMMUNICATION WATCHDOG
-const unsigned long WATCHDOG_TIMEOUT_MS = 1500;
+Adafruit_PWMServoDriver pwm(PCA_ADDR, Wire);
 
-unsigned long lastHeartbeatTime = 0;
+int intensity = 0;                     // Last CONFIRMED requested intensity.
+bool initialized = false;              // pwm.begin() succeeded in setup().
+bool ready = false;                    // Output can be controlled; ON permitted.
+bool fault = false;
+bool timedOut = false;
+bool offPending = true;                // Keep retrying OFF until acknowledged.
+unsigned long lastHeartbeat = 0;
+unsigned long lastOffRetry = 0;
+unsigned long lastRetryLog = 0;
 
-bool watchdogExpired = false;
-bool pcaReady = false;
-bool hardwareFault = false;
+char buffer[32];
+size_t pos = 0;
+bool overflow = false;
 
-// MOTOR STATUS
-int motorIntensity = 0;
-
-// SERIAL BUFFER
-char commandBuffer[48];
-size_t commandLength = 0;
-bool commandOverflow = false;
-
-// PCA9685 DRIVER
-Adafruit_PWMServoDriver pwm(PCA_ADDRESS, Wire);
-
-// ============================================================
-// PCA9685 COMMUNICATION
-// ============================================================
-
-bool pcaDetected() {
-  Wire.beginTransmission(PCA_ADDRESS);
-  return Wire.endTransmission() == 0;
+void heartbeat() {
+  lastHeartbeat = millis();
+  timedOut = false;
 }
 
-bool writePWM(uint16_t on, uint16_t off) {
-  return pwm.setPWM(MOTOR_CHANNEL, on, off) == 0;
-}
-
-// ============================================================
-// MOTOR CONTROL
-//
-// Active-low:
-// HIGH = OFF
-// LOW  = ON
-// ============================================================
-
-bool motorOff() {
-  bool success = writePWM(4096, 0);
-
-  if (success) {
-    motorIntensity = 0;
-  }
-
-  return success;
-}
-
-bool setMotorIntensity(int intensity) {
-  
-  if (intensity < 0 || intensity > 100) {
-    return false;
-  }
-
-  bool success = false;
-
-  if (intensity == 0) {
-    success = motorOff();
-  }
-  else if (intensity == 100) {
-    success = writePWM(0, 4096);
-  }
-  else {
-    uint16_t highTicks =
-      (uint16_t)((100UL - intensity) * 4096UL / 100UL);
-
-    success = writePWM(0, highTicks);
-  }
-
-  if (success) {
-    motorIntensity = intensity;
-  }
-
-  return success;
-}
-
-// ============================================================
-// HARDWARE FAULT
-// ============================================================
-
-void enterHardwareFault() {
-  hardwareFault = true;
-  pcaReady = false;
-
-  // Best-effort shutdown
-  motorOff();
-
-  Serial.println("ERROR:PCA9685_WRITE_FAILED");
-  Serial.println("FAULT:RESET_REQUIRED");
-}
-
-// ============================================================
-// WATCHDOG
-// ============================================================
-
-void refreshHeartbeat() {
-  lastHeartbeatTime = millis();
-  watchdogExpired = false;
-}
-
-void checkWatchdog() {
-  if (!pcaReady || hardwareFault || watchdogExpired) {
-    return;
-  }
-
-  if (WATCHDOG_TIMEOUT_MS == 0) {
-    return;
-  }
-
-  if (millis() - lastHeartbeatTime >=
-      WATCHDOG_TIMEOUT_MS) {
-
-    watchdogExpired = true;
-
-    if (!motorOff()) {
-      enterHardwareFault();
-      return;
+// Always attempt the OFF register write, even when ready==false.
+// The previous firmware blocked OFF and watchdog retries after one I2C error.
+bool writeOff() {
+  const uint8_t result = pwm.setPWM(MOTOR_CH, 4096, 0); // full HIGH, active-low OFF
+  if (result == 0) {
+    intensity = 0;
+    if (initialized) {
+      offPending = false;
+      fault = false;
+      ready = true;
+      return true;
     }
-
-    Serial.println("WATCHDOG:TIMEOUT:MOTOR_OFF");
+    // Writing an OFF register without a successful begin() is not enough to
+    // verify that the PCA9685 was fully configured. Require a power-off reset.
+    offPending = true;
+    fault = true;
+    ready = false;
+    return false;
   }
+
+  // Do NOT declare motor OFF, do NOT discard the last known nonzero intensity,
+  // and do NOT prevent later attempts to write the OFF register.
+  fault = true;
+  ready = false;
+  offPending = true;
+  return false;
 }
 
-// ============================================================
-// INTENSITY VALIDATION
-// ============================================================
+bool writeIntensity(int value) {
+  value = constrain(value, 0, 100);
+  if (value == 0) return writeOff();
+  if (!initialized || !ready || fault || offPending) return false;
 
-bool parseIntensity(const char* text, int &value) {
-  if (*text == '\0') {
+  uint16_t on = 0;
+  uint16_t off = 0;
+  if (value == 100) {
+    off = 4096;                         // full LOW, active-low ON
+  } else {
+    off = (uint16_t)((100UL - (unsigned long)value) * 4096UL / 100UL);
+  }
+
+  if (pwm.setPWM(MOTOR_CH, on, off) != 0) {
+    fault = true;
+    ready = false;
+    offPending = true;                 // Fail closed; continue attempting OFF.
     return false;
   }
 
-  for (const char* p = text; *p; ++p) {
-    if (!isdigit((unsigned char)*p)) {
-      return false;
-    }
-  }
-
-  char* endPointer;
-  long parsed = strtol(text, &endPointer, 10);
-
-  if (*endPointer != '\0' ||
-      parsed < 0 ||
-      parsed > 100) {
-    return false;
-  }
-
-  value = (int)parsed;
+  intensity = value;
   return true;
 }
 
-// ============================================================
-// STATUS
-// ============================================================
+void checkWatchdogAndRetryOff() {
+  const unsigned long now = millis();
 
-void printStatus() {
-  Serial.print("STATUS:M2=");
-  Serial.print(motorIntensity);
-
-  Serial.print(",PCA=");
-  Serial.print(pcaReady ? "OK" : "ERROR");
-
-  Serial.print(",WATCHDOG=");
-  Serial.print(watchdogExpired ? "EXPIRED" : "OK");
-
-  Serial.print(",FAULT=");
-  Serial.println(hardwareFault ? "YES" : "NO");
-}
-
-// ============================================================
-// COMMAND PROCESSOR
-// ============================================================
-
-void processCommand(char* command) {
-
-  // Convert to uppercase
-  for (char* p = command; *p; ++p) {
-    *p = (char)toupper((unsigned char)*p);
+  if (intensity > 0 && now - lastHeartbeat >= WATCHDOG_MS) {
+    if (!timedOut) Serial.println("WATCHDOG:TIMEOUT:OFF_REQUESTED");
+    timedOut = true;
+    offPending = true;
   }
 
-  // PING
-  if (strcmp(command, "PING") == 0) {
-    refreshHeartbeat();
+  // Independent of ready and PING: retry OFF after a failed I2C write.
+  if (offPending && now - lastOffRetry >= OFF_RETRY_MS) {
+    lastOffRetry = now;
+    if (writeOff()) {
+      Serial.println(timedOut ? "WATCHDOG:TIMEOUT:MOTOR_OFF" : "RECOVERY:MOTOR_OFF_CONFIRMED");
+    } else if (now - lastRetryLog >= RETRY_LOG_MS) {
+      lastRetryLog = now;
+      Serial.println("WARN:OFF_RETRY_FAILED");
+    }
+  }
+}
+
+void processCommand(const char* cmd) {
+  if (strcmp(cmd, "PING") == 0) {
+    heartbeat();
     Serial.println("PONG");
     return;
   }
 
-  // STATUS
-  if (strcmp(command, "STATUS") == 0) {
-    printStatus();
+  if (strcmp(cmd, "STATUS") == 0) {
+    Serial.printf("STATUS:M2=%d,PCA=%s,WATCHDOG=%s,FAULT=%s,OFF_PENDING=%s\n",
+                  intensity,
+                  ready ? "OK" : "ERROR",
+                  timedOut ? "EXPIRED" : "OK",
+                  fault ? "YES" : "NO",
+                  offPending ? "YES" : "NO");
     return;
   }
 
-  // OFF
-  if (strcmp(command, "OFF") == 0) {
-
-    if (!pcaReady || hardwareFault) {
-      Serial.println("ERROR:PCA_NOT_READY");
-      return;
+  if (strcmp(cmd, "OFF") == 0) {
+    // OFF is never blocked by the fault flag or 'ready' state.
+    offPending = true;
+    lastOffRetry = millis();
+    if (writeOff()) {
+      heartbeat();
+      Serial.println("OK:OFF");
+    } else {
+      Serial.println(initialized ? "ERROR:PCA9685_WRITE_FAILED" : "ERROR:PCA_NOT_READY");
     }
-
-    if (!motorOff()) {
-      enterHardwareFault();
-      return;
-    }
-
-    refreshHeartbeat();
-
-    Serial.println("OK:OFF");
     return;
   }
 
-  // M2 = INDEX FINGER = LED2
-  if (strncmp(command, "M2:", 3) == 0) {
-
-    int intensity;
-
-    if (!parseIntensity(command + 3, intensity)) {
+  if (strncmp(cmd, "M2:", 3) == 0) {
+    const char* p = cmd + 3;
+    if (*p == '\0') {
       Serial.println("ERROR:INVALID_INTENSITY");
       return;
     }
+    unsigned int value = 0;
+    while (*p != '\0') {
+      if (*p < '0' || *p > '9') {
+        Serial.println("ERROR:INVALID_INTENSITY");
+        return;
+      }
+      value = value * 10U + (unsigned int)(*p - '0');
+      if (value > 100) {
+        Serial.println("ERROR:INVALID_INTENSITY");
+        return;
+      }
+      ++p;
+    }
 
-    if (!pcaReady || hardwareFault) {
+    if (value == 0) {
+      offPending = true;
+      lastOffRetry = millis();
+      if (writeOff()) {
+        heartbeat();
+        Serial.println("OK:M2:0");
+      } else {
+        Serial.println(initialized ? "ERROR:PCA9685_WRITE_FAILED" : "ERROR:PCA_NOT_READY");
+      }
+      return;
+    }
+
+    if (!initialized || !ready || fault || offPending) {
       Serial.println("ERROR:PCA_NOT_READY");
       return;
     }
-
-    if (!setMotorIntensity(intensity)) {
-      enterHardwareFault();
+    if (!writeIntensity((int)value)) {
+      Serial.println("ERROR:PCA9685_WRITE_FAILED");
       return;
     }
-
-    refreshHeartbeat();
-
-    Serial.print("OK:M2:");
-    Serial.println(intensity);
+    heartbeat();
+    Serial.printf("OK:M2:%u\n", value);
     return;
   }
 
-  Serial.print("ERROR:UNKNOWN_COMMAND:");
-  Serial.println(command);
+  Serial.println("ERROR:UNKNOWN_COMMAND");
 }
-
-// ============================================================
-// NONBLOCKING SERIAL COMMUNICATION
-// ============================================================
-
-void handleSerial() {
-
-  while (Serial.available() > 0) {
-
-    char c = (char)Serial.read();
-
-    if (c == '\r') {
-      continue;
-    }
-
-    if (c == '\n') {
-
-      if (commandOverflow) {
-        Serial.println("ERROR:COMMAND_TOO_LONG");
-      }
-      else if (commandLength > 0) {
-
-        commandBuffer[commandLength] = '\0';
-
-        processCommand(commandBuffer);
-      }
-
-      commandLength = 0;
-      commandOverflow = false;
-
-      continue;
-    }
-
-    if (commandOverflow) {
-      continue;
-    }
-
-    if (commandLength < sizeof(commandBuffer) - 1) {
-      commandBuffer[commandLength++] = c;
-    }
-    else {
-      commandOverflow = true;
-    }
-  }
-}
-
-// ============================================================
-// SETUP
-// ============================================================
 
 void setup() {
-
-  Serial.begin(SERIAL_BAUD);
+  Serial.begin(BAUD);
   delay(1000);
+  Serial.println("REGAIN Controller Starting");
 
-  Serial.println();
-  Serial.println("REGAIN Single Motor Controller Starting");
-
-  // Use verified I2C configuration
   Wire.begin(SDA_PIN, SCL_PIN);
   Wire.setClock(100000);
   Wire.setTimeOut(50);
 
-  Serial.println("Checking PCA9685...");
-
-  if (!pcaDetected()) {
-    hardwareFault = true;
-    Serial.println("ERROR:PCA9685_NOT_FOUND");
-    return;
-  }
-
-  Serial.println("PCA9685 DETECTED");
-
-  Serial.println("Initializing PCA9685...");
-
-  if (!pwm.begin()) {
-    hardwareFault = true;
+  initialized = pwm.begin();
+  if (!initialized) {
+    fault = true;
+    ready = false;
+    offPending = true;
     Serial.println("ERROR:PCA9685_INIT_FAILED");
-    return;
+    return;                             // loop still attempts OFF; never permits ON.
   }
 
-  Serial.println("PCA9685 INITIALIZED");
-
-  pwm.setPWMFreq(PWM_FREQUENCY);
+  pwm.setPWMFreq(PWM_FREQ);
   delay(10);
-
-  if (!motorOff()) {
-    enterHardwareFault();
+  offPending = true;
+  if (!writeOff()) {
+    Serial.println("ERROR:PCA9685_WRITE_FAILED");
     return;
   }
 
-  pcaReady = true;
-  refreshHeartbeat();
-
+  heartbeat();
   Serial.println("M2=INDEX:LED2");
-  Serial.println("PWM=1000HZ");
-  Serial.println("WATCHDOG=1500MS");
   Serial.println("READY");
 }
 
-// ============================================================
-// MAIN LOOP
-// ============================================================
-
 void loop() {
-  checkWatchdog();
-  handleSerial();
+  checkWatchdogAndRetryOff();
+
+  while (Serial.available() > 0) {
+    const char c = (char)Serial.read();
+    if (c == '\r') continue;
+    if (c == '\n') {
+      if (overflow) {
+        Serial.println("ERROR:COMMAND_TOO_LONG");
+      } else if (pos > 0) {
+        buffer[pos] = '\0';
+        processCommand(buffer);
+      }
+      pos = 0;
+      overflow = false;
+    } else if (!overflow) {
+      if (pos < sizeof(buffer) - 1) {
+        buffer[pos++] = c;
+      } else {
+        overflow = true;
+      }
+    }
+  }
 }
