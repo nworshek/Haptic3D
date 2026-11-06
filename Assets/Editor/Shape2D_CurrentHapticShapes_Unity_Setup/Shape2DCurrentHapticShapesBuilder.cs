@@ -27,7 +27,7 @@ public static class Shape2DCurrentHapticShapesBuilder
         }
 
         if (container.childCount > 0 && !EditorUtility.DisplayDialog(
-                "Build Shape2D visuals", "Existing children will be preserved. Children named Shape_* may have their generated mesh and renderer updated. Continue?", "Continue", "Cancel"))
+                "Build Shape2D visuals", "Existing children will be preserved. The eight remaining Shape_* meshes and renderers may be updated. Continue?", "Continue", "Cancel"))
             return;
 
         Shape2DDetector detector = manager.shapeDetector;
@@ -50,8 +50,7 @@ public static class Shape2DCurrentHapticShapesBuilder
             Shape2DDetector.ShapeType.Pentagon,
             Shape2DDetector.ShapeType.Hexagon,
             Shape2DDetector.ShapeType.Trapezoid,
-            Shape2DDetector.ShapeType.Star,
-            Shape2DDetector.ShapeType.CylinderSilhouette
+            Shape2DDetector.ShapeType.Star
         };
 
         Dictionary<Shape2DDetector.ShapeType, GameObject> objects = new Dictionary<Shape2DDetector.ShapeType, GameObject>();
@@ -95,7 +94,7 @@ public static class Shape2DCurrentHapticShapesBuilder
             filter.sharedMesh = oldMesh;
             Undo.RecordObject(renderer, "Set Shape2D material");
             renderer.sharedMaterial = material;
-            renderer.enabled = false; // The manager enables familiar shapes only for T0 or test mode.
+            renderer.enabled = false; // Trial manager determines visibility for all eight shapes.
             objects[type] = go;
             EditorUtility.SetDirty(filter);
             EditorUtility.SetDirty(renderer);
@@ -105,12 +104,17 @@ public static class Shape2DCurrentHapticShapesBuilder
         manager.squareRender = objects[Shape2DDetector.ShapeType.Square];
         manager.circleRender = objects[Shape2DDetector.ShapeType.Circle];
         manager.triangleRender = objects[Shape2DDetector.ShapeType.Triangle];
+        manager.diamondRender = objects[Shape2DDetector.ShapeType.Diamond];
+        manager.pentagonRender = objects[Shape2DDetector.ShapeType.Pentagon];
+        manager.hexagonRender = objects[Shape2DDetector.ShapeType.Hexagon];
+        manager.trapezoidRender = objects[Shape2DDetector.ShapeType.Trapezoid];
+        manager.starRender = objects[Shape2DDetector.ShapeType.Star];
         EditorUtility.SetDirty(manager);
         AssetDatabase.SaveAssets();
         EditorSceneManager.MarkSceneDirty(container.gameObject.scene);
         Selection.activeGameObject = container.gameObject;
-        Debug.Log("Shape2D: Created/updated nine visual meshes under CurrentHapticShapes and assigned square/circle/triangle to the trial manager. Save the scene (Ctrl+S). The other six meshes remain hidden; their detection is mathematical.");
-        EditorUtility.DisplayDialog("Shape2D setup complete", "Nine Shape_* visual objects are present under CurrentHapticShapes. Square/Circle/Triangle are assigned to the trial manager. All renderers are initially disabled; the trial manager will show only the correct visible T0 shape. Save the scene.", "OK");
+        Debug.Log("Shape2D: Created/updated eight 2D shape meshes and assigned all eight to Shape2DTrialManager. No CylinderSilhouette is generated. Save the scene (Ctrl+S).");
+        EditorUtility.DisplayDialog("Shape2D setup complete", "Eight Shape_* visual objects are built and assigned to the trial manager. No cylinder is generated. All renderers are initially disabled; the trial manager controls what participants see. Save the scene.", "OK");
     }
 
     private static Material LoadOrCreateMaterial()
@@ -223,21 +227,6 @@ public static class Shape2DCurrentHapticShapesBuilder
                 float a = Mathf.PI * .5f + Mathf.PI * i / 5f;
                 float radius = i % 2 == 0 ? 1f : inner;
                 v.Add(new Vector2(Mathf.Cos(a) * x * radius, Mathf.Sin(a) * y * radius));
-            }
-        }
-        else if (shape == Shape2DDetector.ShapeType.CylinderSilhouette)
-        {
-            float cap = Mathf.Min(y, Mathf.Max(.001f, d.additionalShapeHeight * d.cylinderCapHeightFraction));
-            float cy = y - cap;
-            for (int i = 0; i <= 24; i++)
-            {
-                float a = Mathf.PI * i / 24f;
-                v.Add(new Vector2(Mathf.Cos(a) * x, cy + Mathf.Sin(a) * cap));
-            }
-            for (int i = 0; i <= 24; i++)
-            {
-                float a = Mathf.PI + Mathf.PI * i / 24f;
-                v.Add(new Vector2(Mathf.Cos(a) * x, -cy + Mathf.Sin(a) * cap));
             }
         }
         return v;

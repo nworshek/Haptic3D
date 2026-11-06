@@ -71,6 +71,8 @@ public class ExperimenterTCPServer : MonoBehaviour
     private string shape2DStatusSnapshot =
         "STATUS|0|12|None|None|IDLE|DISCONNECTED|0|0|0|0|NONE|0";
 
+    private string shape2DSequenceSnapshot = "SEQUENCE|UNAVAILABLE";
+
     private readonly object statusLock =
         new object();
 
@@ -349,10 +351,23 @@ public class ExperimenterTCPServer : MonoBehaviour
                 answerState + "|" + (manager.IsParticipantReady() ? "1" : "0");
         }
 
+        // Export the *actual Unity-randomized* 12-trial sequence to the laptop.
+        // Built on Unity's main thread; TCP handler only reads an immutable snapshot.
+        string sequenceSnapshot = "SEQUENCE|UNAVAILABLE";
+        if (shape2DTrialManager != null)
+        {
+            string[] shapes = new string[Shape2DTrialManager.TotalTrials];
+            for (int i = 1; i <= Shape2DTrialManager.TotalTrials; ++i)
+                shapes[i - 1] = shape2DTrialManager.GetShapeForTrial(i).ToString();
+            sequenceSnapshot = "SEQUENCE|" + Shape2DTrialManager.TotalTrials + "|" +
+                               string.Join("|", shapes);
+        }
+
         lock (statusLock)
         {
             statusSnapshot = snapshot;
             shape2DStatusSnapshot = shapeSnapshot;
+            shape2DSequenceSnapshot = sequenceSnapshot;
         }
     }
 
@@ -363,11 +378,13 @@ public class ExperimenterTCPServer : MonoBehaviour
         response = null;
         bool isSharedStatus = command.Equals("STATUS", StringComparison.OrdinalIgnoreCase);
         bool isShapeStatus = command.Equals("SHAPE2D:STATUS", StringComparison.OrdinalIgnoreCase);
-        if (!isSharedStatus && !isShapeStatus) return false;
+        bool isShapeSequence = command.Equals("SHAPE2D:SEQUENCE", StringComparison.OrdinalIgnoreCase);
+        if (!isSharedStatus && !isShapeStatus && !isShapeSequence) return false;
 
         lock (statusLock)
         {
-            response = isShapeStatus ? shape2DStatusSnapshot : statusSnapshot;
+            response = isShapeSequence ? shape2DSequenceSnapshot :
+                       isShapeStatus ? shape2DStatusSnapshot : statusSnapshot;
         }
         return true;
     }
@@ -672,6 +689,18 @@ public class ExperimenterTCPServer : MonoBehaviour
         }
 
         // =====================================================
+        // LAPTOP CSV HANDSHAKE - Python fsyncs CSVs BEFORE this command.
+        // =====================================================
+        const string laptopArmPrefix = "SHAPE2D:LOGGER:ARM:";
+        if (command.StartsWith(laptopArmPrefix, StringComparison.OrdinalIgnoreCase))
+        {
+            string id = command.Substring(laptopArmPrefix.Length).Trim();
+            if (shape2DLogger == null || !shape2DLogger.ArmLaptopLogging(id))
+                Debug.LogError("Shape2D: laptop logger arm failed.");
+            return;
+        }
+
+        // =====================================================
         // PARTICIPANT ID (original shared command, unchanged)
         // =====================================================
 
@@ -848,12 +877,9 @@ public class ExperimenterTCPServer : MonoBehaviour
                 return;
             }
 
-            // The actual stimulus enum is CylinderSilhouette, but a
-            // participant can reasonably answer 'Cylinder'.
-            if (responseText.Equals("Cylinder", StringComparison.OrdinalIgnoreCase) ||
-                responseText.Equals("Cylinder Silhouette", StringComparison.OrdinalIgnoreCase))
-                responseText = "CylinderSilhouette";
-            else if (responseText.Equals("NO_RESPONSE", StringComparison.OrdinalIgnoreCase) ||
+            // Normalize standard responses. Shape names are taken from the
+            // current Shape2DDetector.ShapeType enum (eight active shapes).
+            if (responseText.Equals("NO_RESPONSE", StringComparison.OrdinalIgnoreCase) ||
                      responseText.Equals("No response", StringComparison.OrdinalIgnoreCase))
                 responseText = "No Response";
             else if (responseText.Equals("Unsure", StringComparison.OrdinalIgnoreCase))

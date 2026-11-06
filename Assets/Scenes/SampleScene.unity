@@ -1749,6 +1749,7 @@ GameObject:
   serializedVersion: 6
   m_Component:
   - component: {fileID: 453953285}
+  - component: {fileID: 453953286}
   m_Layer: 0
   m_Name: Shape2DExperiment
   m_TagString: Untagged
@@ -1774,6 +1775,23 @@ Transform:
   m_Father: {fileID: 1223445507}
   m_RootOrder: 0
   m_LocalEulerAnglesHint: {x: 0, y: 0, z: 0}
+--- !u!114 &453953286
+MonoBehaviour:
+  m_ObjectHideFlags: 0
+  m_CorrespondingSourceObject: {fileID: 0}
+  m_PrefabInstance: {fileID: 0}
+  m_PrefabAsset: {fileID: 0}
+  m_GameObject: {fileID: 453953284}
+  m_Enabled: 1
+  m_EditorHideFlags: 0
+  m_Script: {fileID: 11500000, guid: 1b5a66ad2fc9bbb498eead278b52a1bd, type: 3}
+  m_Name: 
+  m_EditorClassIdentifier: 
+  trackedSource: {fileID: 2101888944}
+  projectedSphere: {fileID: 907850632}
+  interactionPlane: {fileID: 1683784513}
+  frontFaceOffset: -0.008
+  handTracker: {fileID: 2045202427}
 --- !u!1 &502568409
 GameObject:
   m_ObjectHideFlags: 0
@@ -2872,7 +2890,7 @@ MeshRenderer:
   m_RenderingLayerMask: 1
   m_RendererPriority: 0
   m_Materials:
-  - {fileID: 10303, guid: 0000000000000000f000000000000000, type: 0}
+  - {fileID: 2100000, guid: f8a4a4ca16908e048bbc06a9492cf3bb, type: 2}
   m_StaticBatchInfo:
     firstSubMesh: 0
     subMeshCount: 0
@@ -3867,7 +3885,7 @@ MonoBehaviour:
   mainCamera: {fileID: 963194228}
   shape2DExperiment: {fileID: 453953285}
   forwardDistance: 0.45
-  verticalOffset: -0.2
+  verticalOffset: -0.1
   calibrateOnStart: 1
 --- !u!1 &1196032393
 GameObject:
@@ -4655,7 +4673,7 @@ Transform:
   m_GameObject: {fileID: 1572611076}
   m_LocalRotation: {x: -0, y: -0, z: -0, w: 1}
   m_LocalPosition: {x: 0, y: 0, z: 0}
-  m_LocalScale: {x: 1, y: 1, z: 1}
+  m_LocalScale: {x: 0.75, y: 0.75, z: 1}
   m_Children:
   - {fileID: 1093233708}
   - {fileID: 123204903}
@@ -4665,7 +4683,6 @@ Transform:
   - {fileID: 543707248}
   - {fileID: 1736053986}
   - {fileID: 1912664727}
-  - {fileID: 1713289196}
   m_Father: {fileID: 453953285}
   m_RootOrder: 2
   m_LocalEulerAnglesHint: {x: 0, y: 0, z: 0}
@@ -5301,9 +5318,8 @@ MonoBehaviour:
   additionalShapeHeight: 0.15
   trapezoidTopWidthFraction: 0.55
   starInnerRadiusFraction: 0.45
-  cylinderCapHeightFraction: 0.22
-  planeDepthTolerance: 0.02
-  planeExitTolerance: 0.03
+  planeDepthTolerance: 0.05
+  planeExitTolerance: 0.07
   shapeExitMargin: 0.005
   showDebugShape: 1
   touchingBoundary: 0
@@ -5387,85 +5403,6 @@ Transform:
   m_Father: {fileID: 220629179}
   m_RootOrder: 0
   m_LocalEulerAnglesHint: {x: 0, y: 0.06, z: 0}
---- !u!1 &1713289195
-GameObject:
-  m_ObjectHideFlags: 0
-  m_CorrespondingSourceObject: {fileID: 0}
-  m_PrefabInstance: {fileID: 0}
-  m_PrefabAsset: {fileID: 0}
-  serializedVersion: 6
-  m_Component:
-  - component: {fileID: 1713289196}
-  - component: {fileID: 1713289198}
-  - component: {fileID: 1713289197}
-  m_Layer: 0
-  m_Name: Shape_Cylinder
-  m_TagString: Untagged
-  m_Icon: {fileID: 0}
-  m_NavMeshLayer: 0
-  m_StaticEditorFlags: 0
-  m_IsActive: 1
---- !u!4 &1713289196
-Transform:
-  m_ObjectHideFlags: 0
-  m_CorrespondingSourceObject: {fileID: 0}
-  m_PrefabInstance: {fileID: 0}
-  m_PrefabAsset: {fileID: 0}
-  m_GameObject: {fileID: 1713289195}
-  m_LocalRotation: {x: 0, y: 0, z: 0, w: 1}
-  m_LocalPosition: {x: 0, y: 0, z: 0}
-  m_LocalScale: {x: 1, y: 1, z: 1}
-  m_Children: []
-  m_Father: {fileID: 1572611077}
-  m_RootOrder: 8
-  m_LocalEulerAnglesHint: {x: 0, y: 0, z: 0}
---- !u!23 &1713289197
-MeshRenderer:
-  m_ObjectHideFlags: 0
-  m_CorrespondingSourceObject: {fileID: 0}
-  m_PrefabInstance: {fileID: 0}
-  m_PrefabAsset: {fileID: 0}
-  m_GameObject: {fileID: 1713289195}
-  m_Enabled: 0
-  m_CastShadows: 1
-  m_ReceiveShadows: 1
-  m_DynamicOccludee: 1
-  m_MotionVectors: 1
-  m_LightProbeUsage: 1
-  m_ReflectionProbeUsage: 1
-  m_RayTracingMode: 2
-  m_RenderingLayerMask: 1
-  m_RendererPriority: 0
-  m_Materials:
-  - {fileID: 2100000, guid: cfa02d7498435d94d8c526c97976494e, type: 2}
-  m_StaticBatchInfo:
-    firstSubMesh: 0
-    subMeshCount: 0
-  m_StaticBatchRoot: {fileID: 0}
-  m_ProbeAnchor: {fileID: 0}
-  m_LightProbeVolumeOverride: {fileID: 0}
-  m_ScaleInLightmap: 1
-  m_ReceiveGI: 1
-  m_PreserveUVs: 0
-  m_IgnoreNormalsForChartDetection: 0
-  m_ImportantGI: 0
-  m_StitchLightmapSeams: 1
-  m_SelectedEditorRenderState: 3
-  m_MinimumChartSize: 4
-  m_AutoUVMaxDistance: 0.5
-  m_AutoUVMaxAngle: 89
-  m_LightmapParameters: {fileID: 0}
-  m_SortingLayerID: 0
-  m_SortingLayer: 0
-  m_SortingOrder: 0
---- !u!33 &1713289198
-MeshFilter:
-  m_ObjectHideFlags: 0
-  m_CorrespondingSourceObject: {fileID: 0}
-  m_PrefabInstance: {fileID: 0}
-  m_PrefabAsset: {fileID: 0}
-  m_GameObject: {fileID: 1713289195}
-  m_Mesh: {fileID: 4300000, guid: f7caca3ab8b51144da0debf7f58f429c, type: 2}
 --- !u!1 &1723008164
 GameObject:
   m_ObjectHideFlags: 0
@@ -5838,6 +5775,11 @@ MonoBehaviour:
   squareRender: {fileID: 1093233707}
   circleRender: {fileID: 123204902}
   triangleRender: {fileID: 1887575849}
+  diamondRender: {fileID: 0}
+  pentagonRender: {fileID: 0}
+  hexagonRender: {fileID: 0}
+  trapezoidRender: {fileID: 0}
+  starRender: {fileID: 0}
   showDevelopmentShape: 1
   workspaceVisualRenderers: []
   currentState: 0
@@ -6247,7 +6189,7 @@ MonoBehaviour:
   boundaryRight: {fileID: 259535096}
   boundaryTop: {fileID: 2064955028}
   boundaryBottom: {fileID: 99954697}
-  boundaryWarning: {fileID: 196018036}
+  boundaryWarning: {fileID: 0}
   fingertipInsideWorkspace: 0
 --- !u!1 &1955883627
 GameObject:

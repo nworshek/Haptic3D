@@ -1,6 +1,6 @@
 """Shape2D 12-trial experimenter panel (Python 3 + tkinter + pyserial).
 
-Only speaks namespaced SHAPE2D commands except the existing shared HAND command.
+Uses SHAPE2D commands and sends the existing shared HAND:RIGHT command on PREPARE.
 Compatible with the Step 5 ExperimenterTCPServer.cs 13-field SHAPE2D:STATUS packet,
 which uses TEST_ON/TEST_OFF in field 12 during test mode.
 The separate Haptic3D GUI and Unity commands are not modified.
@@ -25,14 +25,25 @@ HOLOLENS_IP = "192.168.1.48"
 HOLOLENS_PORT = 5055
 ESP32_PORT = "COM3"
 ESP32_BAUD = 115200
+# Existing Shape2DHapticController uses logical Unity motor 1 for the index finger.
+# Current ESP32 firmware maps M2 to the PCA9685 physical LED2 output.
+# Verify the actual PCB wiring before enabling the physical glove.
+UNITY_INDEX_MOTOR_SLOT = 1
+ESP32_INDEX_MOTOR_SLOT = 2
+ESP32_RESET_SETTLE_SECONDS = 2.0
+ESP32_CONNECT_REPLY_SECONDS = 1.5
+ESP32_REPLY_SECONDS = 0.55
 
-POLL_SECONDS = 0.10
+POLL_SECONDS = 0.10  # Active trial / experimenter test mode
+IDLE_POLL_SECONDS = 0.30  # Reduces TCP load between trials
 WATCHDOG_SECONDS = 1.0
 COMMAND_CONFIRM_SECONDS = 3.0
 ESP32_HEARTBEAT_SECONDS = 0.25
 SHAPES = ("Square", "Circle", "Triangle", "Diamond", "Pentagon",
-          "Hexagon", "Trapezoid", "Star", "CylinderSilhouette")
+          "Hexagon", "Trapezoid", "Star")
 RESPONSES = SHAPES + ("Unsure", "No Response")
+# The experiment always uses the right hand; no per-participant hand selector.
+STUDY_HAND = "RIGHT"
 
 
 def parse_shape_status(raw):
@@ -93,6 +104,8 @@ class NetworkWorker(threading.Thread):
         self.output = output_queue
         self.requests = queue.Queue()
         self.shutdown = threading.Event()
+        self.cancel_requested = threading.Event()
+        self.last_trial_state = "IDLE"
 
     def run(self):
         next_poll = 0.0
@@ -104,6 +117,8 @@ class NetworkWorker(threading.Thread):
             if batch_id is not None:
                 try:
                     for command in commands:
+                        if self.cancel_requested.is_set():
+                            raise RuntimeError("Commands canceled following emergency stop")
                         reply = tcp_exchange(command)
                         if reply != "OK":
                             raise RuntimeError("Unexpected TCP acknowledgement: " + repr(reply))
@@ -115,15 +130,36 @@ class NetworkWorker(threading.Thread):
             now = time.monotonic()
             if now >= next_poll:
                 try:
-                    packet = parse_shape_status(tcp_exchange("SHAPE2D:STATUS"))
-                    self.output.put(("status", packet, time.monotonic()))
+                    started_at = time.monotonic()
+                    raw_status = tcp_exchange("SHAPE2D:STATUS")
+                    try:
+                        packet = parse_shape_status(raw_status)
+                    except ValueError as error:
+                        # Identify malformed/legacy packets separately from Wi-Fi failures.
+                        raise ValueError("{}; Unity replied {!r}".format(
+                            error, raw_status[:180])) from error
+                    self.last_trial_state = packet["state"]
+                    latency_ms = round((time.monotonic() - started_at) * 1000)
+                    self.output.put(("status", packet, time.monotonic(), latency_ms))
                 except (OSError, ValueError) as error:
                     self.output.put(("status_failed", str(error)))
-                next_poll = time.monotonic() + POLL_SECONDS
+                # Keep full-rate contact updates while haptics may be active.
+                interval = (POLL_SECONDS if self.last_trial_state in
+                            ("ACTIVE", "TEST MODE") else IDLE_POLL_SECONDS)
+                next_poll = time.monotonic() + interval
             time.sleep(0.01)
 
     def send(self, action_id, commands):
         self.requests.put((action_id, commands))
+
+    def cancel_queued(self):
+        """Stop an unstarted request after emergency stop; in-flight TCP can still finish."""
+        self.cancel_requested.set()
+        while True:
+            try:
+                self.requests.get_nowait()
+            except queue.Empty:
+                break
 
 
 class Shape2DApp:
@@ -142,6 +178,8 @@ class Shape2DApp:
         self.last_status_at = 0.0
         self.status = None
         self.online = False
+        self.last_status_error = None
+        self.last_status_error_logged_at = 0.0
         self.pending = None
         self.next_action_id = 1
         self.participant_armed = False
@@ -150,9 +188,9 @@ class Shape2DApp:
         self.test_haptics_on = False
         self.emergency_latched = False
         self.active_participant_id = None
+        self.serial_generation = 0
 
         self.participant_id = tk.StringVar()
-        self.hand = tk.StringVar(value="RIGHT")
         self.response = tk.StringVar(value="")
         self.connection_text = tk.StringVar(value="HoloLens: offline")
         self.trial_text = tk.StringVar(value="0 / 12")
@@ -160,7 +198,7 @@ class Shape2DApp:
         self.stimulus_text = tk.StringVar(value="None")
         self.state_text = tk.StringVar(value="IDLE")
         self.response_text = tk.StringVar(value="NONE")
-        self.ready_text = tk.StringVar(value="Not ready")
+        self.ready_text = tk.StringVar(value="Unknown (optional)")
         self.esp_text = tk.StringVar(value="Disconnected")
         self.motor_text = tk.StringVar(value="OFF (not verified)")
         self.feedback_text = tk.StringVar(value="Connect HoloLens and ESP32, then prepare trial 1.")
@@ -190,8 +228,6 @@ class Shape2DApp:
         person.pack(fill="x", pady=6)
         ttk.Label(person, text="Coded participant ID").grid(row=0, column=0, sticky="w")
         ttk.Entry(person, textvariable=self.participant_id, width=26).grid(row=0, column=1, padx=10, sticky="ew")
-        ttk.Label(person, text="Study hand").grid(row=1, column=0, sticky="w", pady=6)
-        ttk.Combobox(person, values=("RIGHT", "LEFT"), textvariable=self.hand, state="readonly", width=12).grid(row=1, column=1, sticky="w", padx=10)
         person.columnconfigure(1, weight=1)
 
         status_box = ttk.LabelFrame(main, text="Verified Unity trial state", padding=10)
@@ -200,7 +236,7 @@ class Shape2DApp:
             ("Trial", self.trial_text), ("Condition", self.condition_text),
             ("Stimulus (experimenter only)", self.stimulus_text),
             ("State", self.state_text), ("Response", self.response_text),
-            ("Fingertip at start/in workspace", self.ready_text))):
+            ("Fingertip at start (optional)", self.ready_text))):
             ttk.Label(status_box, text=label + ":").grid(row=i, column=0, sticky="w", pady=2)
             ttk.Label(status_box, textvariable=variable, font=("Segoe UI", 10, "bold")).grid(row=i, column=1, sticky="w", padx=12)
 
@@ -217,7 +253,7 @@ class Shape2DApp:
         self.answer_select.grid(row=3, column=0, columnspan=2, sticky="ew", padx=3)
         self.record_btn = ttk.Button(trials, text="RECORD RESPONSE", command=self.record_response)
         self.record_btn.grid(row=3, column=2, sticky="ew", padx=3)
-        ttk.Label(trials, text="Next trial unlocks only after Unity confirms the response was saved.", wraplength=570).grid(row=4, column=0, columnspan=3, sticky="w", pady=(8, 0))
+        ttk.Label(trials, text="START does not require fingertip detection. Haptics still require valid tracking; next trial unlocks after Unity confirms the response.", wraplength=570).grid(row=4, column=0, columnspan=3, sticky="w", pady=(8, 0))
         for c in range(3):
             trials.columnconfigure(c, weight=1)
 
@@ -229,6 +265,9 @@ class Shape2DApp:
         ttk.Label(hw, textvariable=self.motor_text).grid(row=1, column=1, sticky="w", padx=8)
         ttk.Button(hw, text="Reconnect ESP32", command=self.connect_serial).grid(row=2, column=0, sticky="w", pady=5)
         ttk.Button(hw, text="ALL MOTORS OFF", command=lambda: self.motors_off(force=True)).grid(row=2, column=1, sticky="w", padx=8)
+        ttk.Label(hw, text="Shape2D index: Unity M{} -> ESP32 M{} (PCA9685 LED2)".format(
+            UNITY_INDEX_MOTOR_SLOT, ESP32_INDEX_MOTOR_SLOT), wraplength=590).grid(
+            row=3, column=0, columnspan=2, sticky="w", pady=(4, 0))
 
         test = ttk.LabelFrame(main, text="Experimenter test mode — not participant trials", padding=10)
         test.pack(fill="x", pady=6)
@@ -264,75 +303,154 @@ class Shape2DApp:
 
     # ---------- serial / motors (always Tk thread) ----------
     def connect_serial(self):
-        # Reconnecting a glove must never resume previously active motor output.
+        """Open COM port without freezing Tk while the ESP32 resets."""
+        self.serial_generation += 1
+        generation = self.serial_generation
         self.participant_armed = False
         self.test_armed = False
         self.test_haptics_on = False
-        self.motors_off(force=True)
         if self.ser is not None:
+            self.motors_off(force=True)  # Best effort; hardware watchdog remains mandatory.
             try:
                 self.ser.close()
             except Exception:
                 pass
-            self.ser = None
+        self.ser = None
         self.serial_verified = False
+        self.off_confirmed = False
         self.motor_cache = {1: 0, 2: 0, 3: 0}
+        self.motor_text.set("OFF NOT CONFIRMED — CHECK HARDWARE")
         if serial is None:
-            self.esp_text.set("pyserial missing: pip install pyserial")
+            self.esp_text.set("pyserial missing: python -m pip install pyserial")
             return
         try:
-            self.ser = serial.Serial(ESP32_PORT, ESP32_BAUD, timeout=0.35, write_timeout=0.35)
-            time.sleep(1.8)  # ESP32 may reset when COM port opens.
-            self.send_serial("OFF")
-            self.ser.reset_input_buffer()
-            self.send_serial("PING")
-            answer = self.ser.readline().decode(errors="replace").strip()
-            if answer != "PONG":
-                self.esp_text.set("NO PONG — physically check glove")
-                self.motors_off(force=True)
-                return
-            self.serial_verified = True
-            self.last_heartbeat = 0.0
-            self.off_confirmed = True
-            self.esp_text.set("CONNECTED (PONG verified)")
-            self.motor_text.set("OFF command sent")
+            self.ser = serial.Serial(
+                ESP32_PORT, ESP32_BAUD, timeout=0.06, write_timeout=0.35
+            )
         except Exception as exc:
             self.esp_text.set("Disconnected: " + str(exc))
-            self.serial_verified = False
-            self.ser = None
-            self.motor_text.set("OFF NOT CONFIRMED — CHECK HARDWARE")
+            return
+        self.esp_text.set("COM port open; checking ESP32 startup...")
+        self.root.after(
+            int(ESP32_RESET_SETTLE_SECONDS * 1000),
+            lambda: self.finish_serial_connect(generation)
+        )
 
-    def send_serial(self, text):
+    def finish_serial_connect(self, generation):
+        if generation != self.serial_generation or self.ser is None:
+            return
+        # Firmware setup prints banners and may reset upon opening USB CDC.
+        try:
+            self.ser.reset_input_buffer()
+        except Exception as exc:
+            self.esp_text.set("COM read error: " + str(exc))
+            self.off_confirmed = False
+            return
+        off_ok = self.serial_exchange("OFF", "OK:OFF", ESP32_CONNECT_REPLY_SECONDS)
+        pong_ok = self.serial_exchange("PING", "PONG", ESP32_CONNECT_REPLY_SECONDS)
+        if off_ok and pong_ok:
+            self.serial_verified = True
+            self.off_confirmed = True
+            self.last_heartbeat = time.monotonic()
+            self.esp_text.set("CONNECTED (PONG + OFF ACK verified)")
+            self.motor_text.set("OFF acknowledged by ESP32")
+        else:
+            self.serial_verified = False
+            self.off_confirmed = False
+            self.esp_text.set("NO PONG / OFF ACK — check firmware, COM port, serial monitor")
+            self.motor_text.set("OFF NOT CONFIRMED — CHECK HARDWARE")
+            # Do not drive motors; intentionally stop sending heartbeats.
+        self.refresh_buttons()
+
+    def serial_exchange(self, command, expected_reply, timeout=ESP32_REPLY_SECONDS):
+        """Send an ESP32 command and wait for its exact acknowledgement.
+
+        Firmware may emit startup/previous diagnostics. Unlike the original
+        implementation, we don't confuse OK:OFF with PONG and don't clear the
+        input buffer after sending PING.
+        """
         if self.ser is None or not self.ser.is_open:
             return False
         try:
-            self.ser.write((text + "\n").encode("utf-8"))
+            # All serial access is on the Tk thread; discard only stale input
+            # BEFORE sending this command, never while awaiting its reply.
+            self.ser.reset_input_buffer()
+            self.ser.write((command + "\n").encode("utf-8"))
             self.ser.flush()
-            return True
-        except (OSError, Exception) as exc:
+            deadline = time.monotonic() + timeout
+            unexpected = []
+            while time.monotonic() < deadline:
+                line = self.ser.readline().decode(errors="replace").strip()
+                if not line:
+                    continue
+                if line == expected_reply:
+                    return True
+                if line.startswith("ERROR:"):
+                    print("ESP32 rejected", command, ":", line)
+                    return False
+                if len(unexpected) < 6:
+                    unexpected.append(line)
+            print("ESP32", command, "did not acknowledge", expected_reply,
+                  "unexpected:", unexpected)
+            return False
+        except Exception as exc:
+            print("ESP32 serial command error:", command, repr(exc))
             self.serial_verified = False
             self.esp_text.set("Serial error: " + str(exc))
             self.motor_text.set("OFF NOT CONFIRMED — CHECK HARDWARE")
             return False
 
     def motors_off(self, force=False):
-        # Always resend OFF when explicitly requested or when output was active.
-        sent = self.send_serial("OFF") if (force or not self.off_confirmed) else True
-        self.off_confirmed = bool(sent)
+        """OFF is considered verified only if firmware replies OK:OFF."""
+        if not force and self.off_confirmed and not any(self.motor_cache.values()):
+            return True
+        acknowledged = self.serial_exchange("OFF", "OK:OFF", timeout=ESP32_REPLY_SECONDS)
+        self.off_confirmed = acknowledged
         self.motor_cache = {1: 0, 2: 0, 3: 0}
-        self.motor_text.set("OFF command sent" if sent else "OFF NOT CONFIRMED — CHECK HARDWARE")
-        return sent
+        self.motor_text.set(
+            "OFF acknowledged by ESP32" if acknowledged
+            else "OFF NOT CONFIRMED — CHECK HARDWARE"
+        )
+        if not acknowledged:
+            self.serial_verified = False
+            self.participant_armed = False
+            self.test_armed = False
+            self.test_haptics_on = False
+        return acknowledged
 
     def set_motor(self, motor, value):
+        """Command physical ESP32 motor channel, with acknowledgement."""
         value = max(0, min(100, int(value)))
-        if self.motor_cache[motor] == value and (value != 0 or self.off_confirmed):
-            return
-        if self.send_serial("M{}:{}".format(motor, value)):
+        if not self.serial_verified:
+            return False
+        if self.motor_cache[motor] == value:
+            return True
+        cmd = "M{}:{}".format(motor, value)
+        if self.serial_exchange(cmd, "OK:" + cmd, timeout=ESP32_REPLY_SECONDS):
             self.motor_cache[motor] = value
-            if value > 0:
+            if value:
                 self.off_confirmed = False
-        else:
-            self.motors_off(force=True)
+            return True
+        self.serial_verified = False
+        self.participant_armed = False
+        self.test_armed = False
+        self.test_haptics_on = False
+        self.esp_text.set("MOTOR ACK MISSING — verify hardware, reconnect")
+        self.motors_off(force=True)
+        return False
+
+    @staticmethod
+    def physical_motor_targets(unity_motor_triplet):
+        """Shape2D has one fingertip motor; avoid driving unrelated channels.
+
+        Unity's logical M1 controls the index motor. For the user's current
+        firmware, index motor wiring is on PCA9685 LED2, exposed as ESP32 M2.
+        """
+        targets = [0, 0, 0]
+        targets[ESP32_INDEX_MOTOR_SLOT - 1] = int(
+            unity_motor_triplet[UNITY_INDEX_MOTOR_SLOT - 1]
+        )
+        return tuple(targets)
 
     # ---------- commands / verification ----------
     def issue(self, action, commands, expected=None):
@@ -361,22 +479,26 @@ class Shape2DApp:
             messagebox.showwarning("Participant ID", "Do not change participant ID during a 12-trial session.")
             return
         self.motors_off(force=True)
-        if self.issue("PREPARE", ["SHAPE2D:PARTICIPANT:" + pid, "HAND:" + self.hand.get(), "SHAPE2D:TRIAL:PREPARE"],
+        if self.issue("PREPARE", ["SHAPE2D:PARTICIPANT:" + pid, "HAND:" + STUDY_HAND, "SHAPE2D:TRIAL:PREPARE"],
                       ("state", "PREPARED", s["trial"] + 1)):
-            self.active_participant_id = pid
+            self.pending["participant_id"] = pid  # Commit only after Unity confirms PREPARED.
 
     def start_trial(self):
         s = self.status
         if not s or s["state"] != "PREPARED":
             self.tell("Prepare a trial first.")
             return
-        if s["condition"] != "T0" and not self.serial_verified:
-            messagebox.showwarning("ESP32", "ESP32 handshake is required for haptic conditions.")
+        # Even visual-only T0 must verify that the connected glove is OFF.
+        # For offline visual simulations, physically disconnect motor power
+        # and use a dedicated no-hardware test configuration instead.
+        if not self.serial_verified or not self.off_confirmed:
+            messagebox.showwarning("ESP32", "ESP32 PONG and motor-OFF acknowledgement are required before any participant trial.")
             return
-        if not s["ready"]:
-            self.tell("Unity says the fingertip is not yet inside the workspace and at the start marker.")
+        # Starting a trial does not require a tracked fingertip or a start-marker contact.
+        # Finger tracking is still required for actual haptic output on the HoloLens.
+        if not self.motors_off(force=True):
+            self.tell("Cannot start: ESP32 did not acknowledge motor OFF.")
             return
-        self.motors_off(force=True)
         if self.issue("START", ["SHAPE2D:TRIAL:START"], ("state", "ACTIVE", s["trial"])):
             self.participant_armed = False  # Only arm AFTER Unity confirms ACTIVE.
 
@@ -399,8 +521,8 @@ class Shape2DApp:
             messagebox.showwarning("Oral answer", "Select a response, Unsure, or No Response.")
             return
         self.motors_off(force=True)
-        if self.issue("RESPONSE", ["SHAPE2D:RESPONSE:" + answer], ("answer", "RECORDED", s["trial"])):
-            self.response.set("")
+        # Keep the selected response until Unity confirms it was recorded.
+        self.issue("RESPONSE", ["SHAPE2D:RESPONSE:" + answer], ("answer", "RECORDED", s["trial"]))
 
     # ---------- experimenter test ----------
     def calibrate(self):
@@ -436,7 +558,9 @@ class Shape2DApp:
         if not self.serial_verified:
             self.tell("ESP32 connection not verified.")
             return
-        self.motors_off(force=True)
+        if not self.motors_off(force=True):
+            self.tell("Cannot enable test haptics: motor OFF acknowledgement missing.")
+            return
         self.test_armed = False
         self.test_haptics_on = False
         self.issue("TEST HAPTICS ON", ["SHAPE2D:TEST:HAPTICS:ON"], ("answer", "TEST_ON", None))
@@ -460,7 +584,10 @@ class Shape2DApp:
         self.test_armed = False
         self.test_haptics_on = False
         self.emergency_latched = True
+        self.online = False  # Stop verified PING heartbeats immediately.
+        self.status = None
         self.pending = None
+        self.worker.cancel_queued()
         self.motors_off(force=True)
         self.tell("EMERGENCY STOP: motors OFF requested. Stop and check hardware; restart both applications for a new session.")
         # Send on an independent socket so an earlier command batch cannot delay it.
@@ -474,26 +601,35 @@ class Shape2DApp:
         except OSError:
             pass  # Hardware OFF was requested locally regardless.
 
-    def on_status(self, packet, received_at):
+    def on_status(self, packet, received_at, latency_ms=None):
+        if self.emergency_latched:
+            return
         # Status can be old by the time it reaches Tk; ignore stale snapshots.
         if time.monotonic() - received_at >= WATCHDOG_SECONDS:
             return
         self.online = True
         self.last_status_at = received_at
+        self.last_status_error = None
         self.status = packet
-        self.connection_text.set("HoloLens: online (SHAPE2D:STATUS verified)")
+        detail = (" — {} ms TCP response".format(latency_ms)
+                  if latency_ms is not None else "")
+        self.connection_text.set("HoloLens: online (SHAPE2D:STATUS verified)" + detail)
         self.trial_text.set("{} / 12".format(packet["trial"]))
         self.condition_text.set(packet["condition"])
         self.stimulus_text.set(packet["stimulus"])
         self.state_text.set(packet["state"])
         self.response_text.set(packet["answer"])
-        self.ready_text.set("READY" if packet["ready"] else "NOT READY")
+        self.ready_text.set("AT START" if packet["ready"] else "NOT AT START (start allowed)")
         if packet["state"] != "ACTIVE":
             self.participant_armed = False
-        if packet["state"] != "TEST MODE" or packet["answer"] != "TEST_ON":
+        if packet["state"] != "TEST MODE":
             self.test_armed = False
             self.test_haptics_on = False
             self.test_selected = None
+        elif packet["answer"] != "TEST_ON":
+            # Test-shape selection MUST survive TEST_OFF status updates.
+            self.test_armed = False
+            self.test_haptics_on = False
         if self.pending and self.pending["acked"]:
             expect = self.pending["expected"]
             if expect is not None:
@@ -504,10 +640,15 @@ class Shape2DApp:
                 if trial is not None and packet["trial"] != trial:
                     confirmed = False
                 if confirmed:
-                    action = self.pending["action"]
+                    completed = self.pending
+                    action = completed["action"]
                     self.pending = None
+                    if action == "PREPARE":
+                        self.active_participant_id = completed.get("participant_id")
                     if action == "START" and packet["condition"] in ("T1", "T2", "T3"):
                         self.participant_armed = True
+                    if action == "RESPONSE":
+                        self.response.set("")
                     if action == "TEST SHAPE":
                         self.test_selected = packet["stimulus"]
                     if action == "TEST HAPTICS ON" and packet["state"] == "TEST MODE":
@@ -535,21 +676,24 @@ class Shape2DApp:
                         and s["state"] == "TEST MODE" and s["answer"] == "TEST_ON"
                         and s["stimulus"] == self.test_selected)
         allowed = (participant_allowed or test_allowed) and self.serial_verified
-        targets = s["motor"] if allowed else (0, 0, 0)
+        targets = self.physical_motor_targets(s["motor"]) if allowed else (0, 0, 0)
         if not allowed or targets == (0, 0, 0):
-            if not self.off_confirmed or any(self.motor_cache.values()):
+            if self.serial_verified and (not self.off_confirmed or any(self.motor_cache.values())):
                 self.motors_off(force=True)
             return
-        for i, value in enumerate(targets, start=1):
-            self.set_motor(i, value)
-        self.motor_text.set("M1={}%, M2={}%, M3={}% (sent)".format(*targets))
+        motor = ESP32_INDEX_MOTOR_SLOT
+        if not self.set_motor(motor, targets[motor - 1]):
+            return
+        self.motor_text.set("ESP32 M{}={}%, mapped physical output (ACK received)".format(
+            motor, targets[motor - 1]))
 
     def refresh_buttons(self):
         s = self.status or {"state": "IDLE", "trial": 0, "answer": "NONE"}
         free = self.online and not self.emergency_latched and self.pending is None
         state = s["state"]
         self.prepare_btn.configure(state="normal" if free and state in ("IDLE", "COMPLETE") and s["trial"] < 12 and (s["trial"] == 0 or s["answer"] == "RECORDED") else "disabled")
-        self.start_btn.configure(state="normal" if free and state == "PREPARED" else "disabled")
+        motor_ready = self.serial_verified and self.off_confirmed
+        self.start_btn.configure(state="normal" if free and state == "PREPARED" and motor_ready else "disabled")
         self.end_btn.configure(state="normal" if free and state == "ACTIVE" else "disabled")
         self.record_btn.configure(state="normal" if free and state == "COMPLETE" and s["answer"] == "PENDING" else "disabled")
         self.test_enter_btn.configure(state="normal" if free and state == "IDLE" and s["trial"] == 0 else "disabled")
@@ -569,9 +713,27 @@ class Shape2DApp:
                 except queue.Empty:
                     break
                 if event[0] == "status":
-                    self.on_status(event[1], event[2])
+                    self.on_status(event[1], event[2],
+                                   event[3] if len(event) > 3 else None)
                 elif event[0] == "status_failed":
-                    self.connection_text.set("HoloLens status unavailable: " + event[1][:60])
+                    reason = event[1]
+                    self.last_status_error = reason
+                    now_failure = time.monotonic()
+                    if now_failure - self.last_status_error_logged_at >= 3.0:
+                        print("[Shape2D TCP] " + reason)
+                        self.last_status_error_logged_at = now_failure
+                    self.connection_text.set("HoloLens: status failure — " + reason[:110])
+                    if self.online:
+                        # One failed/malformed poll is enough to disarm physical haptics.
+                        self.online = False
+                        self.status = None
+                        self.participant_armed = False
+                        self.test_armed = False
+                        self.test_haptics_on = False
+                        self.test_selected = None
+                        self.pending = None
+                        self.motors_off(force=True)
+                        self.tell("Unity STATUS failed ({}); haptics disarmed. Review trial before continuing.".format(reason[:90]))
                 elif event[0] == "command_ok":
                     if self.pending and event[1] == self.pending["id"]:
                         self.pending["acked"] = True
@@ -593,7 +755,11 @@ class Shape2DApp:
                     self.test_selected = None
                     self.motors_off(force=True)
                     self.tell("HoloLens status lost: motors OFF. End the interrupted trial and review the log before continuing.")
-                self.connection_text.set("HoloLens: offline / invalid status")
+                if self.last_status_error:
+                    self.connection_text.set("HoloLens: offline — " +
+                                             self.last_status_error[:115])
+                else:
+                    self.connection_text.set("HoloLens: offline / awaiting status")
             if self.pending and now - self.pending["issued_at"] > COMMAND_CONFIRM_SECONDS:
                 action = self.pending["action"]
                 self.pending = None
@@ -601,14 +767,14 @@ class Shape2DApp:
                 self.motors_off(force=True)
                 self.tell(action + " not verified within 3s. Check Unity Console and trial status.")
             if self.online and self.serial_verified and (now - self.last_heartbeat) > ESP32_HEARTBEAT_SECONDS:
-                if self.send_serial("PING"):
-                    self.last_heartbeat = now
-                    try:
-                        self.ser.reset_input_buffer()
-                    except Exception:
-                        pass
+                if self.serial_exchange("PING", "PONG", timeout=ESP32_REPLY_SECONDS):
+                    self.last_heartbeat = time.monotonic()
                 else:
+                    self.serial_verified = False
                     self.participant_armed = False
+                    self.test_armed = False
+                    self.test_haptics_on = False
+                    self.esp_text.set("PONG LOST — haptics disarmed")
                     self.motors_off(force=True)
             self.refresh_buttons()
         finally:
@@ -620,11 +786,11 @@ class Shape2DApp:
         self.motors_off(force=True)
         # Best effort Unity stop with a bounded network timeout.
         self.send_emergency_best_effort()
+        self.worker.cancel_queued()
         self.worker.shutdown.set()
+        self.serial_generation += 1  # invalidate scheduled reconnect callback
         if self.ser is not None:
             try:
-                self.ser.write(b"OFF\n")
-                self.ser.flush()
                 self.ser.close()
             except Exception:
                 pass

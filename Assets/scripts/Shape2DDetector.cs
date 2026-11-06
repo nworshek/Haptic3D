@@ -15,8 +15,7 @@ public class Shape2DDetector : MonoBehaviour
         Pentagon = 4,
         Hexagon = 5,
         Trapezoid = 6,
-        Star = 7,
-        CylinderSilhouette = 8
+        Star = 7
     }
 
     [Header("References")]
@@ -44,9 +43,6 @@ public class Shape2DDetector : MonoBehaviour
     [Range(0.2f, 0.85f)]
     [Tooltip("Star inner point radius relative to outer point radius.")]
     public float starInnerRadiusFraction = 0.45f;
-    [Range(0.05f, 0.49f)]
-    [Tooltip("Height of each rounded cylinder end as a fraction of overall height. This is a flat 2D silhouette.")]
-    public float cylinderCapHeightFraction = 0.22f;
 
     [Header("Detection")]
     [Tooltip("Maximum fingertip distance from interaction plane when entering.")]
@@ -121,9 +117,6 @@ public class Shape2DDetector : MonoBehaviour
             case ShapeType.Circle:
                 return point.magnitude <= Mathf.Max(0f, circleRadius) + margin;
 
-            case ShapeType.CylinderSilhouette:
-                return InsideCylinderSilhouette(point, margin);
-
             default:
                 Vector2[] polygon = GetPolygon(shape);
                 if (polygon == null || polygon.Length < 3) return false;
@@ -139,27 +132,6 @@ public class Shape2DDetector : MonoBehaviour
                 }
                 return false;
         }
-    }
-
-    // Flat, filled vertical capsule-like silhouette used as the experimental
-    // 'cylinder' stimulus. No 3D collider, depth, or 3D geometry is involved.
-    private bool InsideCylinderSilhouette(Vector2 point, float margin)
-    {
-        float halfW = Mathf.Max(0.001f, additionalShapeWidth) * 0.5f;
-        float halfH = Mathf.Max(0.001f, additionalShapeHeight) * 0.5f;
-        float capY = Mathf.Max(0.001f, additionalShapeHeight * cylinderCapHeightFraction);
-        capY = Mathf.Min(capY, halfH);
-        float centerY = halfH - capY;
-
-        // Central body; rounded ends above and below it.
-        if (Mathf.Abs(point.y) <= centerY && Mathf.Abs(point.x) <= halfW + margin)
-            return true;
-
-        float dy = Mathf.Abs(point.y) - centerY;
-        if (dy < 0f) dy = 0f;
-        float rx = halfW + margin;
-        float ry = capY + margin;
-        return (point.x * point.x) / (rx * rx) + (dy * dy) / (ry * ry) <= 1f;
     }
 
     private Vector2[] GetPolygon(ShapeType shape)
@@ -253,9 +225,7 @@ public class Shape2DDetector : MonoBehaviour
             case ShapeType.Circle:
                 DrawEllipse(Mathf.Max(0f, circleRadius), Mathf.Max(0f, circleRadius));
                 break;
-            case ShapeType.CylinderSilhouette:
-                DrawCylinderSilhouette();
-                break;
+
             default:
                 Vector2[] vertices = GetPolygon(activeShape);
                 if (vertices != null)
@@ -274,26 +244,6 @@ public class Shape2DDetector : MonoBehaviour
             float b = (i + 1) * 2f * Mathf.PI / n;
             Gizmos.DrawLine(new Vector3(Mathf.Cos(a) * rx, Mathf.Sin(a) * ry, 0f),
                             new Vector3(Mathf.Cos(b) * rx, Mathf.Sin(b) * ry, 0f));
-        }
-    }
-
-    private void DrawCylinderSilhouette()
-    {
-        const int segments = 40;
-        float hw = Mathf.Max(0.001f, additionalShapeWidth) * 0.5f;
-        float hh = Mathf.Max(0.001f, additionalShapeHeight) * 0.5f;
-        float cap = Mathf.Min(hh, Mathf.Max(0.001f, additionalShapeHeight * cylinderCapHeightFraction));
-        float cy = hh - cap;
-        Gizmos.DrawLine(new Vector3(-hw, -cy, 0f), new Vector3(-hw, cy, 0f));
-        Gizmos.DrawLine(new Vector3(hw, -cy, 0f), new Vector3(hw, cy, 0f));
-        for (int i = 0; i < segments; i++)
-        {
-            float a = i * Mathf.PI / segments;
-            float b = (i + 1) * Mathf.PI / segments;
-            Gizmos.DrawLine(new Vector3(Mathf.Cos(a) * hw, cy + Mathf.Sin(a) * cap, 0f),
-                            new Vector3(Mathf.Cos(b) * hw, cy + Mathf.Sin(b) * cap, 0f));
-            Gizmos.DrawLine(new Vector3(Mathf.Cos(a) * hw, -cy - Mathf.Sin(a) * cap, 0f),
-                            new Vector3(Mathf.Cos(b) * hw, -cy - Mathf.Sin(b) * cap, 0f));
         }
     }
 

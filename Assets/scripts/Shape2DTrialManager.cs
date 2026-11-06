@@ -19,9 +19,16 @@ public class Shape2DTrialManager : MonoBehaviour
     // =========================================================
 
     [Header("Development Shape Visualization")]
+    // Assign the matching Shape_* roots from CurrentHapticShapes.
+    // Only renderers are toggled; the detection geometry remains active.
     public GameObject squareRender;
     public GameObject circleRender;
     public GameObject triangleRender;
+    public GameObject diamondRender;
+    public GameObject pentagonRender;
+    public GameObject hexagonRender;
+    public GameObject trapezoidRender;
+    public GameObject starRender;
 
     [Tooltip("Development only. Turn OFF for participant trials.")]
     public bool showDevelopmentShape = true;
@@ -69,7 +76,6 @@ public class Shape2DTrialManager : MonoBehaviour
             Shape2DDetector.ShapeType.Hexagon,
             Shape2DDetector.ShapeType.Trapezoid,
             Shape2DDetector.ShapeType.Star,
-            Shape2DDetector.ShapeType.CylinderSilhouette
         };
         trialSequence[0] = familiar[0];
         trialSequence[1] = familiar[1];
@@ -547,13 +553,20 @@ public class Shape2DTrialManager : MonoBehaviour
 
     private void UpdateShapeVisualization()
     {
-        // Only experimenter test mode can display the selected shape.
-        // Never deactivate shape GameObjects: their other components may be needed.
+        // Participant trials: show the current shape in T0 only.
+        // T1, T2 and T3 are haptic conditions: hide ALL shape visuals.
+        // Experimenter test mode may show the selected shape for setup.
+        // Keep GameObjects active so their nonvisual components still run.
         bool showShapes = (experimenterTestMode && showDevelopmentShape) ||
                           (currentState == TrialState.Active && CurrentConditionIndex == 0);
         SetShapeRenderers(squareRender, showShapes && currentShape == Shape2DDetector.ShapeType.Square);
         SetShapeRenderers(circleRender, showShapes && currentShape == Shape2DDetector.ShapeType.Circle);
         SetShapeRenderers(triangleRender, showShapes && currentShape == Shape2DDetector.ShapeType.Triangle);
+        SetShapeRenderers(diamondRender, showShapes && currentShape == Shape2DDetector.ShapeType.Diamond);
+        SetShapeRenderers(pentagonRender, showShapes && currentShape == Shape2DDetector.ShapeType.Pentagon);
+        SetShapeRenderers(hexagonRender, showShapes && currentShape == Shape2DDetector.ShapeType.Hexagon);
+        SetShapeRenderers(trapezoidRender, showShapes && currentShape == Shape2DDetector.ShapeType.Trapezoid);
+        SetShapeRenderers(starRender, showShapes && currentShape == Shape2DDetector.ShapeType.Star);
 
         // Workspace is visible for setup and test mode, hidden once trials are prepared.
         bool showWorkspace = currentTrialNumber == 0 || experimenterTestMode;

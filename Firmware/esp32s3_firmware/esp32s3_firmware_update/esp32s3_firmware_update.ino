@@ -1,426 +1,378 @@
 
+#include <Arduino.h>
 #include <Wire.h>
 #include <Adafruit_PWMServoDriver.h>
+#include <ctype.h>
+#include <stdlib.h>
+#include <string.h>
 
 // ============================================================
+// RE:GAIN - SINGLE MOTOR HAPTIC CONTROLLER
+//
+// Board: Seeed XIAO ESP32-S3
+// Driver: PCA9685
+// Motor: M2 = Index Finger = LED2
+// ============================================================
+
 // HARDWARE CONFIGURATION
-// ============================================================
-
 #define SDA_PIN 5
 #define SCL_PIN 6
-
 #define PCA_ADDRESS 0x40
+#define MOTOR_CHANNEL 2
 
-#define INDEX_CHANNEL 0
-#define MIDDLE_CHANNEL 2
-#define RING_CHANNEL 15
-
-#define PWM_FREQUENCY 1000
 #define SERIAL_BAUD 115200
+#define PWM_FREQUENCY 1000
 
-// ============================================================
 // COMMUNICATION WATCHDOG
-// ============================================================
-
-// Python will send PING every 250 ms.
-// Stop motors if no valid communication for 1500 ms.
-
 const unsigned long WATCHDOG_TIMEOUT_MS = 1500;
 
 unsigned long lastHeartbeatTime = 0;
 
 bool watchdogExpired = false;
-bool motorsActive = false;
+bool pcaReady = false;
+bool hardwareFault = false;
 
-// ============================================================
-// PCA9685
-// ============================================================
-
-Adafruit_PWMServoDriver pwm =
-    Adafruit_PWMServoDriver(PCA_ADDRESS);
-
-// ============================================================
 // MOTOR STATUS
+int motorIntensity = 0;
+
+// SERIAL BUFFER
+char commandBuffer[48];
+size_t commandLength = 0;
+bool commandOverflow = false;
+
+// PCA9685 DRIVER
+Adafruit_PWMServoDriver pwm(PCA_ADDRESS, Wire);
+
+// ============================================================
+// PCA9685 COMMUNICATION
 // ============================================================
 
-int indexIntensity = 0;
-int middleIntensity = 0;
-int ringIntensity = 0;
+bool pcaDetected() {
+  Wire.beginTransmission(PCA_ADDRESS);
+  return Wire.endTransmission() == 0;
+}
 
-// ============================================================
-// SETUP
-// ============================================================
-
-void setup()
-{
-    Serial.begin(SERIAL_BAUD);
-    Serial.setTimeout(50);
-
-    delay(1000);
-
-    Serial.println();
-    Serial.println("ESP32S3 Haptic Controller Starting...");
-
-    Wire.begin(SDA_PIN, SCL_PIN);
-
-    pwm.begin();
-    pwm.setPWMFreq(PWM_FREQUENCY);
-
-    delay(10);
-
-    // Always initialize in a safe OFF state.
-    allMotorsOff();
-
-    lastHeartbeatTime = millis();
-
-    Serial.println("M1 = Index  -> LED0");
-    Serial.println("M2 = Middle -> LED2");
-    Serial.println("M3 = Ring   -> LED15");
-    Serial.println("WATCHDOG = 1500 ms");
-    Serial.println("READY");
+bool writePWM(uint16_t on, uint16_t off) {
+  return pwm.setPWM(MOTOR_CHANNEL, on, off) == 0;
 }
 
 // ============================================================
-// MAIN LOOP
+// MOTOR CONTROL
+//
+// Active-low:
+// HIGH = OFF
+// LOW  = ON
 // ============================================================
 
-void loop()
-{
-    // Check for serial commands.
-    if (Serial.available() > 0)
-    {
-        String command = Serial.readStringUntil('\n');
+bool motorOff() {
+  bool success = writePWM(4096, 0);
 
-        command.trim();
+  if (success) {
+    motorIntensity = 0;
+  }
 
-        if (command.length() > 0)
-        {
-            processCommand(command);
-        }
-    }
+  return success;
+}
 
-    // Check communication watchdog.
-    checkWatchdog();
+bool setMotorIntensity(int intensity) {
+  
+  if (intensity < 0 || intensity > 100) {
+    return false;
+  }
+
+  bool success = false;
+
+  if (intensity == 0) {
+    success = motorOff();
+  }
+  else if (intensity == 100) {
+    success = writePWM(0, 4096);
+  }
+  else {
+    uint16_t highTicks =
+      (uint16_t)((100UL - intensity) * 4096UL / 100UL);
+
+    success = writePWM(0, highTicks);
+  }
+
+  if (success) {
+    motorIntensity = intensity;
+  }
+
+  return success;
+}
+
+// ============================================================
+// HARDWARE FAULT
+// ============================================================
+
+void enterHardwareFault() {
+  hardwareFault = true;
+  pcaReady = false;
+
+  // Best-effort shutdown
+  motorOff();
+
+  Serial.println("ERROR:PCA9685_WRITE_FAILED");
+  Serial.println("FAULT:RESET_REQUIRED");
 }
 
 // ============================================================
 // WATCHDOG
 // ============================================================
 
-void refreshHeartbeat()
-{
-    lastHeartbeatTime = millis();
-
-    // A heartbeat restores communication status,
-    // but never restores a previous motor intensity.
-    watchdogExpired = false;
+void refreshHeartbeat() {
+  lastHeartbeatTime = millis();
+  watchdogExpired = false;
 }
 
-void checkWatchdog()
-{
-    unsigned long elapsed =
-        millis() - lastHeartbeatTime;
+void checkWatchdog() {
+  if (!pcaReady || hardwareFault || watchdogExpired) {
+    return;
+  }
 
-    if (elapsed >= WATCHDOG_TIMEOUT_MS)
-    {
-        if (!watchdogExpired)
-        {
-            watchdogExpired = true;
+  if (WATCHDOG_TIMEOUT_MS == 0) {
+    return;
+  }
 
-            // Force all motor channels OFF.
-            allMotorsOff();
+  if (millis() - lastHeartbeatTime >=
+      WATCHDOG_TIMEOUT_MS) {
 
-            Serial.println("WATCHDOG:TIMEOUT:MOTORS_OFF");
-        }
-    }
-}
+    watchdogExpired = true;
 
-// ============================================================
-// COMMAND PROCESSING
-// ============================================================
-
-void processCommand(String command)
-{
-    command.toUpperCase();
-
-    // --------------------------------------------------------
-    // PING / HEARTBEAT
-    // --------------------------------------------------------
-
-    if (command == "PING")
-    {
-        refreshHeartbeat();
-
-        Serial.println("PONG");
-        return;
+    if (!motorOff()) {
+      enterHardwareFault();
+      return;
     }
 
-    // --------------------------------------------------------
-    // ALL MOTORS OFF
-    // --------------------------------------------------------
-
-    if (command == "OFF")
-    {
-        allMotorsOff();
-
-        refreshHeartbeat();
-
-        Serial.println("OK:OFF");
-        return;
-    }
-
-    // --------------------------------------------------------
-    // STATUS
-    // --------------------------------------------------------
-
-    if (command == "STATUS")
-    {
-        // STATUS is diagnostic only.
-        // It does not refresh the watchdog.
-
-        Serial.print("STATUS:M1=");
-        Serial.print(indexIntensity);
-
-        Serial.print(",M2=");
-        Serial.print(middleIntensity);
-
-        Serial.print(",M3=");
-        Serial.println(ringIntensity);
-
-        return;
-    }
-
-    // --------------------------------------------------------
-    // MOTOR 1 - INDEX
-    // --------------------------------------------------------
-
-    if (command.startsWith("M1:"))
-    {
-        int intensity;
-
-        if (!parseIntensity(command, intensity))
-        {
-            Serial.println("ERROR:INVALID_INTENSITY");
-            return;
-        }
-
-        refreshHeartbeat();
-
-        setMotorIntensity(INDEX_CHANNEL, intensity);
-
-        indexIntensity = intensity;
-
-        updateMotorActiveStatus();
-
-        Serial.print("OK:M1:");
-        Serial.println(intensity);
-
-        return;
-    }
-
-    // --------------------------------------------------------
-    // MOTOR 2 - MIDDLE
-    // --------------------------------------------------------
-
-    if (command.startsWith("M2:"))
-    {
-        int intensity;
-
-        if (!parseIntensity(command, intensity))
-        {
-            Serial.println("ERROR:INVALID_INTENSITY");
-            return;
-        }
-
-        refreshHeartbeat();
-
-        setMotorIntensity(MIDDLE_CHANNEL, intensity);
-
-        middleIntensity = intensity;
-
-        updateMotorActiveStatus();
-
-        Serial.print("OK:M2:");
-        Serial.println(intensity);
-
-        return;
-    }
-
-    // --------------------------------------------------------
-    // MOTOR 3 - RING
-    // --------------------------------------------------------
-
-    if (command.startsWith("M3:"))
-    {
-        int intensity;
-
-        if (!parseIntensity(command, intensity))
-        {
-            Serial.println("ERROR:INVALID_INTENSITY");
-            return;
-        }
-
-        refreshHeartbeat();
-
-        setMotorIntensity(RING_CHANNEL, intensity);
-
-        ringIntensity = intensity;
-
-        updateMotorActiveStatus();
-
-        Serial.print("OK:M3:");
-        Serial.println(intensity);
-
-        return;
-    }
-
-    // --------------------------------------------------------
-    // UNKNOWN COMMAND
-    // --------------------------------------------------------
-
-    Serial.print("ERROR:UNKNOWN_COMMAND:");
-    Serial.println(command);
+    Serial.println("WATCHDOG:TIMEOUT:MOTOR_OFF");
+  }
 }
 
 // ============================================================
 // INTENSITY VALIDATION
 // ============================================================
 
-bool parseIntensity(
-    const String &command,
-    int &intensity
-)
-{
-    String value = command.substring(3);
-    value.trim();
+bool parseIntensity(const char* text, int &value) {
+  if (*text == '\0') {
+    return false;
+  }
 
-    if (value.length() == 0)
-    {
-        return false;
+  for (const char* p = text; *p; ++p) {
+    if (!isdigit((unsigned char)*p)) {
+      return false;
+    }
+  }
+
+  char* endPointer;
+  long parsed = strtol(text, &endPointer, 10);
+
+  if (*endPointer != '\0' ||
+      parsed < 0 ||
+      parsed > 100) {
+    return false;
+  }
+
+  value = (int)parsed;
+  return true;
+}
+
+// ============================================================
+// STATUS
+// ============================================================
+
+void printStatus() {
+  Serial.print("STATUS:M2=");
+  Serial.print(motorIntensity);
+
+  Serial.print(",PCA=");
+  Serial.print(pcaReady ? "OK" : "ERROR");
+
+  Serial.print(",WATCHDOG=");
+  Serial.print(watchdogExpired ? "EXPIRED" : "OK");
+
+  Serial.print(",FAULT=");
+  Serial.println(hardwareFault ? "YES" : "NO");
+}
+
+// ============================================================
+// COMMAND PROCESSOR
+// ============================================================
+
+void processCommand(char* command) {
+
+  // Convert to uppercase
+  for (char* p = command; *p; ++p) {
+    *p = (char)toupper((unsigned char)*p);
+  }
+
+  // PING
+  if (strcmp(command, "PING") == 0) {
+    refreshHeartbeat();
+    Serial.println("PONG");
+    return;
+  }
+
+  // STATUS
+  if (strcmp(command, "STATUS") == 0) {
+    printStatus();
+    return;
+  }
+
+  // OFF
+  if (strcmp(command, "OFF") == 0) {
+
+    if (!pcaReady || hardwareFault) {
+      Serial.println("ERROR:PCA_NOT_READY");
+      return;
     }
 
-    for (unsigned int i = 0; i < value.length(); i++)
-    {
-        if (value[i] < '0' || value[i] > '9')
-        {
-            return false;
-        }
+    if (!motorOff()) {
+      enterHardwareFault();
+      return;
     }
 
-    long parsed = value.toInt();
+    refreshHeartbeat();
 
-    intensity = constrain(parsed, 0L, 100L);
+    Serial.println("OK:OFF");
+    return;
+  }
 
-    return true;
-}
+  // M2 = INDEX FINGER = LED2
+  if (strncmp(command, "M2:", 3) == 0) {
 
-// ============================================================
-// MOTOR INTENSITY CONTROL
-// ============================================================
+    int intensity;
 
-void setMotorIntensity(
-    int channel,
-    int intensity
-)
-{
-    intensity = constrain(intensity, 0, 100);
-
-    // --------------------------------------------------------
-    // 0% = OFF
-    // --------------------------------------------------------
-
-    if (intensity == 0)
-    {
-        motorOff(channel);
-        return;
+    if (!parseIntensity(command + 3, intensity)) {
+      Serial.println("ERROR:INVALID_INTENSITY");
+      return;
     }
 
-    // --------------------------------------------------------
-    // 100% = FULL ON
-    // --------------------------------------------------------
-
-    if (intensity == 100)
-    {
-        motorFullOn(channel);
-        return;
+    if (!pcaReady || hardwareFault) {
+      Serial.println("ERROR:PCA_NOT_READY");
+      return;
     }
 
-    /*
-        ACTIVE-LOW PWM
+    if (!setMotorIntensity(intensity)) {
+      enterHardwareFault();
+      return;
+    }
 
-        HIGH = motor OFF
-        LOW  = motor ON
+    refreshHeartbeat();
 
-        Lower PWM OFF count = stronger vibration.
-    */
+    Serial.print("OK:M2:");
+    Serial.println(intensity);
+    return;
+  }
 
-    int pwmValue =
-        map(intensity, 0, 100, 4095, 0);
-
-    pwm.setPWM(
-        channel,
-        0,
-        pwmValue
-    );
+  Serial.print("ERROR:UNKNOWN_COMMAND:");
+  Serial.println(command);
 }
 
 // ============================================================
-// TURN OFF ONE MOTOR
+// NONBLOCKING SERIAL COMMUNICATION
 // ============================================================
 
-void motorOff(int channel)
-{
-    // Force PCA9685 output HIGH.
-    // Active-low motor driver: HIGH = OFF.
+void handleSerial() {
 
-    pwm.setPWM(
-        channel,
-        4096,
-        0
-    );
+  while (Serial.available() > 0) {
+
+    char c = (char)Serial.read();
+
+    if (c == '\r') {
+      continue;
+    }
+
+    if (c == '\n') {
+
+      if (commandOverflow) {
+        Serial.println("ERROR:COMMAND_TOO_LONG");
+      }
+      else if (commandLength > 0) {
+
+        commandBuffer[commandLength] = '\0';
+
+        processCommand(commandBuffer);
+      }
+
+      commandLength = 0;
+      commandOverflow = false;
+
+      continue;
+    }
+
+    if (commandOverflow) {
+      continue;
+    }
+
+    if (commandLength < sizeof(commandBuffer) - 1) {
+      commandBuffer[commandLength++] = c;
+    }
+    else {
+      commandOverflow = true;
+    }
+  }
 }
 
 // ============================================================
-// FULL ON ONE MOTOR
+// SETUP
 // ============================================================
 
-void motorFullOn(int channel)
-{
-    // Force PCA9685 output LOW.
-    // Active-low motor driver: LOW = ON.
+void setup() {
 
-    pwm.setPWM(
-        channel,
-        0,
-        4096
-    );
+  Serial.begin(SERIAL_BAUD);
+  delay(1000);
+
+  Serial.println();
+  Serial.println("REGAIN Single Motor Controller Starting");
+
+  // Use verified I2C configuration
+  Wire.begin(SDA_PIN, SCL_PIN);
+  Wire.setClock(100000);
+  Wire.setTimeOut(50);
+
+  Serial.println("Checking PCA9685...");
+
+  if (!pcaDetected()) {
+    hardwareFault = true;
+    Serial.println("ERROR:PCA9685_NOT_FOUND");
+    return;
+  }
+
+  Serial.println("PCA9685 DETECTED");
+
+  Serial.println("Initializing PCA9685...");
+
+  if (!pwm.begin()) {
+    hardwareFault = true;
+    Serial.println("ERROR:PCA9685_INIT_FAILED");
+    return;
+  }
+
+  Serial.println("PCA9685 INITIALIZED");
+
+  pwm.setPWMFreq(PWM_FREQUENCY);
+  delay(10);
+
+  if (!motorOff()) {
+    enterHardwareFault();
+    return;
+  }
+
+  pcaReady = true;
+  refreshHeartbeat();
+
+  Serial.println("M2=INDEX:LED2");
+  Serial.println("PWM=1000HZ");
+  Serial.println("WATCHDOG=1500MS");
+  Serial.println("READY");
 }
 
 // ============================================================
-// TURN ALL MOTORS OFF
+// MAIN LOOP
 // ============================================================
 
-void allMotorsOff()
-{
-    indexIntensity = 0;
-    middleIntensity = 0;
-    ringIntensity = 0;
-
-    motorOff(INDEX_CHANNEL);
-    motorOff(MIDDLE_CHANNEL);
-    motorOff(RING_CHANNEL);
-
-    motorsActive = false;
-}
-
-// ============================================================
-// MOTOR ACTIVITY STATUS
-// ============================================================
-
-void updateMotorActiveStatus()
-{
-    motorsActive =
-        indexIntensity > 0 ||
-        middleIntensity > 0 ||
-        ringIntensity > 0;
+void loop() {
+  checkWatchdog();
+  handleSerial();
 }
