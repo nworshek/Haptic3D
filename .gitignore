@@ -50,6 +50,9 @@ sysinfo.txt
 # Signing certificates
 *.pfx
 
+# IRB / human-subjects documents (consent forms, protocols, questionnaires) - never commit
+Documentation/IRBNET-Documentation/
+
 # Shape2D participant data
 REGAIN_Shape2D_Data/
 Shape2D Test Data/
